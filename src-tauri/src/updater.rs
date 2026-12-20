@@ -150,7 +150,7 @@ fn fetch_remote_text(url: &str) -> Option<String> {
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
          $r = Invoke-WebRequest -Uri {q} -UseBasicParsing -TimeoutSec 12 -Headers @{{'User-Agent'='PulseBar-Updater'}}; \
          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-         Write-Output $r.Content"
+         if ($r.Content -is [byte[]]) {{ [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($r.Content)) }} else {{ [Console]::Out.Write($r.Content) }}"
     );
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
@@ -194,7 +194,7 @@ pub fn check_for_update(
     if is_http_url(update_source) {
         let (manifest_url, _exe_url) = build_remote_urls(update_source);
         let manifest = fetch_remote_text(&manifest_url)
-            .and_then(|s| serde_json::from_str::<UpdateManifest>(&s).ok());
+            .and_then(|s| serde_json::from_str::<UpdateManifest>(s.trim_start_matches('\u{feff}')).ok());
         let remote_sha = manifest
             .as_ref()
             .map(|m| m.sha256.trim().to_ascii_lowercase())
@@ -219,7 +219,7 @@ pub fn check_for_update(
     let update_dir = Path::new(update_source.trim());
     let manifest = std::fs::read_to_string(update_dir.join("manifest.json"))
         .ok()
-        .and_then(|s| serde_json::from_str::<UpdateManifest>(&s).ok());
+        .and_then(|s| serde_json::from_str::<UpdateManifest>(s.trim_start_matches('\u{feff}')).ok());
 
     let source_exe = resolve_update_exe(update_dir);
     let source_sha = source_exe
