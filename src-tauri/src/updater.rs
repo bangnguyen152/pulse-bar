@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateManifest {
@@ -296,7 +296,9 @@ pub fn build_self_update_script(
         .map(|p| ps_single_quote(&p.to_string_lossy()))
         .unwrap_or_else(|| "'.'".to_string());
     let cleanup_line = if cleanup_source {
-        format!("Remove-Item -LiteralPath {src} -Force -ErrorAction SilentlyContinue\n")
+        format!(
+            "if ($copied) {{ Remove-Item -LiteralPath {src} -Force -ErrorAction SilentlyContinue }}\n"
+        )
     } else {
         String::new()
     };
@@ -304,24 +306,47 @@ pub fn build_self_update_script(
     format!(
         r#"$ErrorActionPreference = 'SilentlyContinue'
 $oldPid = {pid}
-for ($i = 0; $i -lt 40; $i++) {{
+for ($i = 0; $i -lt 50; $i++) {{
     if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 150
 }}
 $copied = $false
-for ($j = 0; $j -lt 15; $j++) {{
+for ($j = 0; $j -lt 30; $j++) {{
     try {{
         Copy-Item -LiteralPath {src} -Destination {dst} -Force -ErrorAction Stop
         $copied = $true
         break
     }} catch {{
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 250
     }}
 }}
 {cleanup_line}Start-Process -FilePath {dst} -WorkingDirectory {work_dir}
+Start-Sleep -Milliseconds 150
 Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 "#
     )
+}
+
+fn spawn_detached_ps1(script_path: &Path) -> Result<(), String> {
+    // Note: CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive on Windows;
+    // combining them causes powershell.exe to exit 0 without running -File.
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &script_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| format!("Không khởi chạy được tiến trình cập nhật: {e}"))?;
+    Ok(())
 }
 
 pub fn launch_self_update(
@@ -335,23 +360,14 @@ pub fn launch_self_update(
     let pid = std::process::id();
     let script = build_self_update_script(pid, source_exe, target_exe, cleanup_source);
     let script_path = std::env::temp_dir().join(format!("pulsebar_self_update_{pid}.ps1"));
-    std::fs::write(&script_path, script)
+    // Prepend UTF-8 BOM so Windows PowerShell 5.1 parses Unicode/Vietnamese paths reliably.
+    let mut bytes = Vec::with_capacity(3 + script.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(script.as_bytes());
+    std::fs::write(&script_path, bytes)
         .map_err(|e| format!("Không tạo được script cập nhật tạm: {e}"))?;
 
-    Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            &script_path.to_string_lossy(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .map_err(|e| format!("Không khởi chạy được tiến trình cập nhật: {e}"))?;
-
+    spawn_detached_ps1(&script_path)?;
     Ok(())
 }
 
@@ -416,5 +432,32 @@ mod tests {
         let (m, e) = build_remote_urls("https://github.com/user/pulse-bar/releases/latest/download/");
         assert_eq!(m, "https://github.com/user/pulse-bar/releases/latest/download/manifest.json");
         assert_eq!(e, "https://github.com/user/pulse-bar/releases/latest/download/PulseBar.exe");
+    }
+
+    #[test]
+    fn test_detached_powershell_actually_executes_script() {
+        let base = std::env::temp_dir().join(format!("pulsebar_ps_exec_{}", std::process::id()));
+        let _ = fs::create_dir_all(&base);
+        let marker = base.join("ran.txt");
+        let ps1 = base.join("test.ps1");
+        let _ = fs::remove_file(&marker);
+        let q_marker = ps_single_quote(&marker.to_string_lossy());
+        let body = format!("Set-Content -LiteralPath {q_marker} -Value 'OK'\n");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(body.as_bytes());
+        fs::write(&ps1, bytes).unwrap();
+
+        spawn_detached_ps1(&ps1).unwrap();
+
+        let mut ran = false;
+        for _ in 0..40 {
+            if marker.is_file() {
+                ran = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = fs::remove_dir_all(&base);
+        assert!(ran, "Detached PowerShell self-update script must execute");
     }
 }
