@@ -116,15 +116,11 @@ pub fn compute_file_sha256(path: &Path) -> Option<String> {
     Some(sha256_bytes(&bytes))
 }
 
+pub const DEFAULT_GITHUB_RELEASE_URL: &str =
+    "https://github.com/bangnguyen152/pulse-bar/releases/latest/download";
+
 pub fn default_update_dir() -> String {
-    // Points to <repo>/dist-portable/updates by default (overrideable in config.json)
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let project_root = manifest_dir.parent().unwrap_or(&manifest_dir);
-    project_root
-        .join("dist-portable")
-        .join("updates")
-        .to_string_lossy()
-        .to_string()
+    DEFAULT_GITHUB_RELEASE_URL.to_string()
 }
 
 pub fn resolve_update_exe(update_dir: &Path) -> Option<PathBuf> {
