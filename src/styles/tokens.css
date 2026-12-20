@@ -1,0 +1,71 @@
+:root {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --text-primary: #f4f7fb;
+  --text-secondary: #a1acbe;
+  --text-muted: #7c879b;
+  --ring-track: rgba(255, 255, 255, 0.13);
+  --bar-hover-bg: rgba(255, 255, 255, 0.085);
+  --bar-hover-border: rgba(255, 255, 255, 0.11);
+  --bar-active-bg: rgba(255, 255, 255, 0.12);
+  --flyout-bg: rgba(16, 20, 30, 0.84);
+  --flyout-border: rgba(255, 255, 255, 0.11);
+  --card-bg: rgba(255, 255, 255, 0.048);
+  --card-border: rgba(255, 255, 255, 0.08);
+  --control-bg: rgba(255, 255, 255, 0.06);
+  --control-active: rgba(56, 189, 248, 0.22);
+  --control-active-text: #e0f2fe;
+}
+
+html[data-theme="light"] {
+  --text-primary: #141923;
+  --text-secondary: #4a5568;
+  --text-muted: #64748b;
+  --ring-track: rgba(15, 23, 42, 0.12);
+  --bar-hover-bg: rgba(15, 23, 42, 0.07);
+  --bar-hover-border: rgba(15, 23, 42, 0.11);
+  --bar-active-bg: rgba(15, 23, 42, 0.11);
+  --flyout-bg: rgba(244, 247, 252, 0.86);
+  --flyout-border: rgba(15, 23, 42, 0.12);
+  --card-bg: rgba(255, 255, 255, 0.65);
+  --card-border: rgba(15, 23, 42, 0.08);
+  --control-bg: rgba(15, 23, 42, 0.06);
+  --control-active: rgba(14, 165, 233, 0.18);
+  --control-active-text: #0369a1;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.hidden {
+  display: none !important;
+}
+
+@keyframes pulseSoft {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.92); }
+}
+
+@keyframes hotBreath {
+  0%, 100% { filter: drop-shadow(0 0 2px currentColor); }
+  50% { filter: drop-shadow(0 0 7px currentColor); }
+}

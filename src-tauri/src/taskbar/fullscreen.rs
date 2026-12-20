@@ -1,0 +1,91 @@
+use crate::taskbar::dock::{query_primary_monitor_and_work_area, PixelRect};
+use windows::core::w;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Gdi::{
+    MonitorFromWindow, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+};
+
+pub fn is_rect_fullscreen(wnd: PixelRect, monitor: PixelRect) -> bool {
+    wnd.left <= monitor.left
+        && wnd.top <= monitor.top
+        && wnd.right >= monitor.right
+        && wnd.bottom >= monitor.bottom
+}
+
+fn is_shell_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "XamlExplorerHostIslandWindow"
+            | "Windows.UI.Core.CoreWindow"
+    )
+}
+
+pub fn is_primary_fullscreen(own_hwnds: &[isize]) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+        let fg_raw = fg.0 as isize;
+        if own_hwnds.contains(&fg_raw) {
+            return false;
+        }
+
+        let mut cls_buf = [0u16; 128];
+        let len = GetClassNameW(fg, &mut cls_buf) as usize;
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len]);
+            if is_shell_class(&cls) {
+                return false;
+            }
+        }
+
+        // Only hide primary taskbar bar when foreground window is on the primary monitor
+        if let Ok(taskbar_hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            let primary_mon = MonitorFromWindow(taskbar_hwnd, MONITOR_DEFAULTTOPRIMARY);
+            let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+            if !fg_mon.is_invalid() && fg_mon != primary_mon {
+                return false;
+            }
+        }
+
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                return true;
+            }
+        }
+
+        let mut rect = RECT::default();
+        if GetWindowRect(fg, &mut rect).is_err() {
+            return false;
+        }
+
+        if let Some((monitor, _work, _scale)) = query_primary_monitor_and_work_area() {
+            return is_rect_fullscreen(rect.into(), monitor);
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_rect_fullscreen_detects_borderless_and_ignores_normal() {
+        let monitor = PixelRect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(is_rect_fullscreen(monitor, monitor));
+        let maximized = PixelRect { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert!(!is_rect_fullscreen(maximized, monitor));
+    }
+}

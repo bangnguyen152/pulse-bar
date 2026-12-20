@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default permissions for PulseBar bar and flyout windows","local":true,"windows":["bar","flyout"],"permissions":["core:default","core:event:default","core:window:default"]}}

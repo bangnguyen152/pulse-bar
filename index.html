@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="vi" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PulseBar</title>
+    <link rel="stylesheet" href="/src/styles/tokens.css" />
+    <link rel="stylesheet" href="/src/styles/bar.css" />
+  </head>
+  <body>
+    <button id="bar-root" class="bar-pill" type="button" title="PulseBar — Bấm để xem chi tiết">
+      <div class="metric-item" id="m-cpu">
+        <svg class="mini-ring" viewBox="0 0 28 28" aria-hidden="true">
+          <circle class="ring-track" cx="14" cy="14" r="11" />
+          <circle class="ring-arc" id="arc-cpu" cx="14" cy="14" r="11" />
+          <text class="ring-letter" x="14" y="16.8">C</text>
+        </svg>
+        <div class="metric-text tnum">
+          <div class="metric-top" id="val-cpu-temp">—°</div>
+          <div class="metric-sub" id="val-cpu-use">0%</div>
+        </div>
+      </div>
+
+      <div class="metric-item" id="m-ram">
+        <svg class="mini-ring" viewBox="0 0 28 28" aria-hidden="true">
+          <circle class="ring-track" cx="14" cy="14" r="11" />
+          <circle class="ring-arc" id="arc-ram" cx="14" cy="14" r="11" />
+          <text class="ring-letter" x="14" y="16.8">R</text>
+        </svg>
+        <div class="metric-text tnum">
+          <div class="metric-top" id="val-ram-use">0%</div>
+          <div class="metric-sub" id="val-ram-gb">0.0G</div>
+        </div>
+      </div>
+
+      <div class="metric-item" id="m-gpu">
+        <svg class="mini-ring" viewBox="0 0 28 28" aria-hidden="true">
+          <circle class="ring-track" cx="14" cy="14" r="11" />
+          <circle class="ring-arc" id="arc-gpu" cx="14" cy="14" r="11" />
+          <text class="ring-letter" x="14" y="16.8">G</text>
+        </svg>
+        <div class="metric-text tnum">
+          <div class="metric-top" id="val-gpu-temp">—°</div>
+          <div class="metric-sub" id="val-gpu-use">0%</div>
+        </div>
+      </div>
+    </button>
+    <script type="module" src="/src/bar.ts"></script>
+  </body>
+</html>
