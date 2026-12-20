@@ -8,6 +8,7 @@ pub mod updater;
 use crate::config::{default_config_path, load_config, sanitize, save_config, AppConfig};
 use crate::sensors::cpu_temp_pawnio::PawnIoCpuTempProvider;
 use crate::sensors::cpu_usage::{read_cpu_brand_name, CpuUsageProvider};
+use crate::sensors::gpu_amd::AmdAdlGpuProvider;
 use crate::sensors::gpu_nvml::{GpuProvider, NullGpuProvider, NvmlGpuProvider};
 use crate::sensors::power::{
     build_history_lists, calc_evn_vnd, estimate_cpu_watts_fallback, load_energy_store,
@@ -86,12 +87,19 @@ struct SensorEngine {
     last_energy_save_ts: Instant,
 }
 
+fn create_gpu_provider() -> Box<dyn GpuProvider> {
+    if let Some(nvml) = NvmlGpuProvider::try_new() {
+        return Box::new(nvml);
+    }
+    if let Some(amd) = AmdAdlGpuProvider::try_new() {
+        return Box::new(amd);
+    }
+    Box::new(NullGpuProvider)
+}
+
 impl SensorEngine {
     fn new(resource_dirs: Vec<PathBuf>, energy_path: PathBuf) -> Self {
-        let gpu: Box<dyn GpuProvider> = match NvmlGpuProvider::try_new() {
-            Some(nvml) => Box::new(nvml),
-            None => Box::new(NullGpuProvider),
-        };
+        let gpu = create_gpu_provider();
         let (day_key, month_key, year_key) = local_date_keys();
         let energy = load_energy_store(&energy_path, &day_key, &month_key, &year_key);
         let now = Instant::now();
@@ -212,9 +220,7 @@ impl SensorEngine {
     fn recheck(&mut self, cfg: &AppConfig) -> TelemetrySnapshot {
         self.cpu_temp.reinitialize();
         if self.gpu.sample().status == GpuStatus::Unavailable {
-            if let Some(nvml) = NvmlGpuProvider::try_new() {
-                self.gpu = Box::new(nvml);
-            }
+            self.gpu = create_gpu_provider();
         }
         self.sample(cfg)
     }
@@ -564,39 +570,39 @@ fn show_bar_context_menu(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn check_update(state: tauri::State<'_, Arc<AppState>>) -> updater::UpdateStatus {
-    let update_dir = state
+    let update_source = state
         .config
         .lock()
-        .map(|c| PathBuf::from(&c.update_dir))
-        .unwrap_or_else(|_| PathBuf::from(updater::default_update_dir()));
+        .map(|c| c.update_dir.clone())
+        .unwrap_or_else(|_| updater::default_update_dir());
     let current_exe = std::env::current_exe().unwrap_or_default();
-    updater::check_for_update(&current_exe, env!("CARGO_PKG_VERSION"), &update_dir)
+    updater::check_for_update(&current_exe, env!("CARGO_PKG_VERSION"), &update_source)
 }
 
 #[tauri::command]
 fn apply_update(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
-    let update_dir = state
+    let update_source = state
         .config
         .lock()
-        .map(|c| PathBuf::from(&c.update_dir))
-        .unwrap_or_else(|_| PathBuf::from(updater::default_update_dir()));
+        .map(|c| c.update_dir.clone())
+        .unwrap_or_else(|_| updater::default_update_dir());
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Không xác định được file thực thi hiện tại: {e}"))?;
-    let status = updater::check_for_update(&current_exe, env!("CARGO_PKG_VERSION"), &update_dir);
+    let status = updater::check_for_update(&current_exe, env!("CARGO_PKG_VERSION"), &update_source);
     if !status.has_update {
         return Err(format!(
             "Bạn đang dùng phiên bản mới nhất (v{}).",
             status.current_version
         ));
     }
-    let Some(source_exe) = updater::resolve_update_exe(&update_dir) else {
-        return Err("Không tìm thấy file PulseBar.exe bản mới trong thư mục cập nhật.".to_string());
-    };
+
+    let (source_exe, cleanup_source) =
+        updater::prepare_update_binary(&update_source, status.latest_sha256.as_deref())?;
 
     // Save energy & release single-instance lock cleanly before self-replacing
     flush_energy_impl(&app);
     state.instance_guard.release();
-    updater::launch_self_update(&source_exe, &current_exe)?;
+    updater::launch_self_update(&source_exe, &current_exe, cleanup_source)?;
     app.exit(0);
     Ok(())
 }

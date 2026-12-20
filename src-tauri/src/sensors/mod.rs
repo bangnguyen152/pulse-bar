@@ -1,5 +1,6 @@
 pub mod cpu_temp_pawnio;
 pub mod cpu_usage;
+pub mod gpu_amd;
 pub mod gpu_nvml;
 pub mod power;
 pub mod ram;

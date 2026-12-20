@@ -1,0 +1,71 @@
+name: Release PulseBar Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies & verify
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Run Rust unit tests & build release
+        run: |
+          cargo test --lib --manifest-path src-tauri/Cargo.toml
+          cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+
+      - name: Package Portable Release & Manifest
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) { $tag = "v1.2.0" }
+          $ver = $tag.TrimStart("v")
+          New-Item -ItemType Directory -Force -Path dist-release/PulseBar/resources | Out-Null
+          Copy-Item -Force src-tauri/target/release/pulse-bar.exe dist-release/PulseBar.exe
+          Copy-Item -Force src-tauri/target/release/pulse-bar.exe dist-release/PulseBar/PulseBar.exe
+          Copy-Item -Force resources/README-CAI-DAT.txt dist-release/PulseBar/README-CAI-DAT.txt
+          Copy-Item -Force src-tauri/resources/* dist-release/PulseBar/resources/
+
+          $sha = (Get-FileHash dist-release/PulseBar.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = [ordered]@{
+            version  = $ver
+            built_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm UTC")
+            sha256   = $sha
+            notes    = "PulseBar $tag (Intel + AMD CPU/GPU)"
+          } | ConvertTo-Json -Depth 3
+          [System.IO.File]::WriteAllText("dist-release/manifest.json", $manifest, [System.Text.UTF8Encoding]::new($false))
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            (Resolve-Path "dist-release/PulseBar").Path,
+            (Join-Path (Resolve-Path "dist-release").Path "PulseBar-portable.zip"),
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $true
+          )
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-release/PulseBar.exe
+            dist-release/manifest.json
+            dist-release/PulseBar-portable.zip

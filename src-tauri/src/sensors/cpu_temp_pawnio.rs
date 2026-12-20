@@ -7,15 +7,22 @@ use std::path::PathBuf;
 use std::time::Instant;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
 
+// Intel MSRs
 const MSR_IA32_THERM_STATUS: u64 = 0x19C;
 const MSR_IA32_TEMPERATURE_TARGET: u64 = 0x1A2;
 const MSR_IA32_PACKAGE_THERM_STATUS: u64 = 0x1B1;
-const MSR_RAPL_POWER_UNIT: u64 = 0x606;
-const MSR_PKG_ENERGY_STATUS: u64 = 0x611;
-const MSR_DRAM_ENERGY_STATUS: u64 = 0x619;
+const MSR_INTEL_RAPL_POWER_UNIT: u64 = 0x606;
+const MSR_INTEL_PKG_ENERGY_STATUS: u64 = 0x611;
+const MSR_INTEL_DRAM_ENERGY_STATUS: u64 = 0x619;
 
-// Embed official signed IntelMSR.bin (5.4 KB) directly so single-file portable PulseBar.exe never loses it
+// AMD Family 17h / 19h / 1Ah (Ryzen Zen 1..5) SMN & RAPL MSRs
+const SMN_AMD_F17H_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
+const MSR_AMD_RAPL_POWER_UNIT: u64 = 0xC001_0299;
+const MSR_AMD_PKG_ENERGY_STATUS: u64 = 0xC001_029B;
+
+// Embed official signed PawnIO modules directly inside PulseBar.exe (zero external files needed)
 const EMBEDDED_INTEL_MSR: &[u8] = include_bytes!("../../resources/IntelMSR.bin");
+const EMBEDDED_AMD_FAM17: &[u8] = include_bytes!("../../resources/AMDFamily17.bin");
 
 type PawnIoOpenFn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
 type PawnIoLoadFn = unsafe extern "system" fn(*mut c_void, *const u8, usize) -> i32;
@@ -29,6 +36,34 @@ type PawnIoExecuteFn = unsafe extern "system" fn(
     *mut usize,
 ) -> i32;
 type PawnIoCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuVendor {
+    Intel,
+    Amd,
+    Other,
+}
+
+pub fn detect_cpu_vendor() -> CpuVendor {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        let res = std::arch::x86_64::__cpuid(0);
+        #[cfg(target_arch = "x86")]
+        let res = std::arch::x86::__cpuid(0);
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&res.ebx.to_le_bytes());
+        bytes[4..8].copy_from_slice(&res.edx.to_le_bytes());
+        bytes[8..12].copy_from_slice(&res.ecx.to_le_bytes());
+        return match &bytes {
+            b"GenuineIntel" => CpuVendor::Intel,
+            b"AuthenticAMD" => CpuVendor::Amd,
+            _ => CpuVendor::Other,
+        };
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    CpuVendor::Other
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CpuTempReading {
@@ -68,7 +103,24 @@ pub fn decode_therm_status(msr_val: u64, tj_max: f32) -> Option<f32> {
     }
 }
 
+/// Decodes AMD Family 17h/19h/1Ah THM_TCON_CUR_TMP (SMN 0x00059800).
+/// Bits 31:21 = 11-bit raw temp in 0.125°C steps; bit 19 = RANGE_SEL (-49°C offset when set).
+pub fn decode_amd_f17h_tctl(raw_smn: u32) -> Option<f32> {
+    if raw_smn == 0 || raw_smn == u32::MAX {
+        return None;
+    }
+    let cur_tmp = (raw_smn >> 21) as f32 * 0.125;
+    let range_sel = (raw_smn & (1u32 << 19)) != 0;
+    let temp = if range_sel { cur_tmp - 49.0 } else { cur_tmp };
+    if temp.is_finite() && (0.0..=125.0).contains(&temp) {
+        Some(temp)
+    } else {
+        None
+    }
+}
+
 struct ActivePawnIo {
+    vendor: CpuVendor,
     lib: Library,
     handle: *mut c_void,
     tj_max: f32,
@@ -78,15 +130,16 @@ struct ActivePawnIo {
 }
 
 impl ActivePawnIo {
-    fn read_msr(&self, msr: u64) -> Option<u64> {
+    fn execute_u64(&self, ioctl_name: &[u8], arg: u64) -> Option<u64> {
         unsafe {
-            let exec: libloading::Symbol<PawnIoExecuteFn> = self.lib.get(b"pawnio_execute\0").ok()?;
-            let input = [msr];
+            let exec: libloading::Symbol<PawnIoExecuteFn> =
+                self.lib.get(b"pawnio_execute\0").ok()?;
+            let input = [arg];
             let mut output = [0u64; 1];
             let mut ret_size: usize = 0;
             let hr = exec(
                 self.handle,
-                b"ioctl_read_msr\0".as_ptr() as *const c_char,
+                ioctl_name.as_ptr() as *const c_char,
                 input.as_ptr(),
                 1,
                 output.as_mut_ptr(),
@@ -99,6 +152,14 @@ impl ActivePawnIo {
                 None
             }
         }
+    }
+
+    fn read_msr(&self, msr: u64) -> Option<u64> {
+        self.execute_u64(b"ioctl_read_msr\0", msr)
+    }
+
+    fn read_smn(&self, addr: u64) -> Option<u32> {
+        self.execute_u64(b"ioctl_read_smn\0", addr).map(|v| v as u32)
     }
 }
 
@@ -113,17 +174,18 @@ impl Drop for ActivePawnIo {
 }
 
 pub struct PawnIoCpuTempProvider {
+    vendor: CpuVendor,
     resource_dirs: Vec<PathBuf>,
     active: Option<ActivePawnIo>,
     last_status: TempStatus,
 }
 
-// Handle is owned exclusively by the telemetry background thread.
 unsafe impl Send for PawnIoCpuTempProvider {}
 
 impl PawnIoCpuTempProvider {
     pub fn new(resource_dirs: Vec<PathBuf>) -> Self {
         let mut p = Self {
+            vendor: detect_cpu_vendor(),
             resource_dirs,
             active: None,
             last_status: TempStatus::MissingPawnio,
@@ -132,25 +194,35 @@ impl PawnIoCpuTempProvider {
         p
     }
 
-    fn find_intel_msr_blob(&self) -> Vec<u8> {
+    fn find_module_blob(&self) -> Option<Vec<u8>> {
+        let (filename, embedded): (&str, &[u8]) = match self.vendor {
+            CpuVendor::Intel => ("IntelMSR.bin", EMBEDDED_INTEL_MSR),
+            CpuVendor::Amd => ("AMDFamily17.bin", EMBEDDED_AMD_FAM17),
+            CpuVendor::Other => return None,
+        };
+
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-        let mut candidates = vec![PathBuf::from(pf).join("PawnIO").join("IntelMSR.bin")];
+        let mut candidates = vec![PathBuf::from(pf).join("PawnIO").join(filename)];
         for dir in &self.resource_dirs {
-            candidates.push(dir.join("IntelMSR.bin"));
-            candidates.push(dir.join("resources").join("IntelMSR.bin"));
+            candidates.push(dir.join(filename));
+            candidates.push(dir.join("resources").join(filename));
         }
         for path in candidates {
             if let Ok(bytes) = std::fs::read(&path) {
                 if !bytes.is_empty() {
-                    return bytes;
+                    return Some(bytes);
                 }
             }
         }
-        EMBEDDED_INTEL_MSR.to_vec()
+        Some(embedded.to_vec())
     }
 
     pub fn reinitialize(&mut self) {
         self.active = None;
+        if self.vendor == CpuVendor::Other {
+            self.last_status = TempStatus::Unsupported;
+            return;
+        }
         if !is_process_elevated() {
             self.last_status = TempStatus::NotElevated;
             return;
@@ -168,11 +240,10 @@ impl PawnIoCpuTempProvider {
             return;
         };
 
-        let blob = self.find_intel_msr_blob();
-        if blob.is_empty() {
-            self.last_status = TempStatus::MissingPawnio;
+        let Some(blob) = self.find_module_blob() else {
+            self.last_status = TempStatus::Unsupported;
             return;
-        }
+        };
 
         unsafe {
             let Ok(open_fn) = lib.get::<PawnIoOpenFn>(b"pawnio_open\0") else {
@@ -201,6 +272,7 @@ impl PawnIoCpuTempProvider {
             }
 
             let mut active = ActivePawnIo {
+                vendor: self.vendor,
                 lib,
                 handle,
                 tj_max: 100.0,
@@ -208,21 +280,36 @@ impl PawnIoCpuTempProvider {
                 prev_pkg_energy: None,
                 prev_dram_energy: None,
             };
-            if let Some(target_msr) = active.read_msr(MSR_IA32_TEMPERATURE_TARGET) {
-                active.tj_max = decode_tj_max(target_msr);
-            }
-            if let Some(unit_msr) = active.read_msr(MSR_RAPL_POWER_UNIT) {
-                active.rapl_unit_j = rapl_energy_unit_joules(unit_msr);
-            }
+
             let now = Instant::now();
-            if let Some(pkg_e) = active.read_msr(MSR_PKG_ENERGY_STATUS) {
-                active.prev_pkg_energy = Some((pkg_e as u32, now));
-            }
-            if let Some(dram_e) = active.read_msr(MSR_DRAM_ENERGY_STATUS) {
-                if dram_e != 0 {
-                    active.prev_dram_energy = Some((dram_e as u32, now));
+            match self.vendor {
+                CpuVendor::Intel => {
+                    if let Some(target_msr) = active.read_msr(MSR_IA32_TEMPERATURE_TARGET) {
+                        active.tj_max = decode_tj_max(target_msr);
+                    }
+                    if let Some(unit_msr) = active.read_msr(MSR_INTEL_RAPL_POWER_UNIT) {
+                        active.rapl_unit_j = rapl_energy_unit_joules(unit_msr);
+                    }
+                    if let Some(pkg_e) = active.read_msr(MSR_INTEL_PKG_ENERGY_STATUS) {
+                        active.prev_pkg_energy = Some((pkg_e as u32, now));
+                    }
+                    if let Some(dram_e) = active.read_msr(MSR_INTEL_DRAM_ENERGY_STATUS) {
+                        if dram_e != 0 {
+                            active.prev_dram_energy = Some((dram_e as u32, now));
+                        }
+                    }
                 }
+                CpuVendor::Amd => {
+                    if let Some(unit_msr) = active.read_msr(MSR_AMD_RAPL_POWER_UNIT) {
+                        active.rapl_unit_j = rapl_energy_unit_joules(unit_msr);
+                    }
+                    if let Some(pkg_e) = active.read_msr(MSR_AMD_PKG_ENERGY_STATUS) {
+                        active.prev_pkg_energy = Some((pkg_e as u32, now));
+                    }
+                }
+                CpuVendor::Other => {}
             }
+
             self.active = Some(active);
             self.last_status = TempStatus::Ok;
         }
@@ -239,6 +326,20 @@ impl PawnIoCpuTempProvider {
             };
         };
 
+        match active.vendor {
+            CpuVendor::Intel => Self::sample_intel(active),
+            CpuVendor::Amd => Self::sample_amd(active),
+            CpuVendor::Other => CpuTempReading {
+                package_temp_c: None,
+                max_core_temp_c: None,
+                package_power_w: None,
+                dram_power_w: None,
+                status: TempStatus::Unsupported,
+            },
+        }
+    }
+
+    fn sample_intel(active: &mut ActivePawnIo) -> CpuTempReading {
         let package = active
             .read_msr(MSR_IA32_PACKAGE_THERM_STATUS)
             .and_then(|v| decode_therm_status(v, active.tj_max));
@@ -247,7 +348,7 @@ impl PawnIoCpuTempProvider {
         let mut dram_power_w = None;
         if let Some(unit_j) = active.rapl_unit_j {
             let now = Instant::now();
-            if let Some(pkg_msr) = active.read_msr(MSR_PKG_ENERGY_STATUS) {
+            if let Some(pkg_msr) = active.read_msr(MSR_INTEL_PKG_ENERGY_STATUS) {
                 let raw = pkg_msr as u32;
                 if let Some((prev, prev_ts)) = active.prev_pkg_energy {
                     let dt = now.duration_since(prev_ts).as_secs_f64();
@@ -255,7 +356,7 @@ impl PawnIoCpuTempProvider {
                 }
                 active.prev_pkg_energy = Some((raw, now));
             }
-            if let Some(dram_msr) = active.read_msr(MSR_DRAM_ENERGY_STATUS) {
+            if let Some(dram_msr) = active.read_msr(MSR_INTEL_DRAM_ENERGY_STATUS) {
                 let raw = dram_msr as u32;
                 if raw != 0 {
                     if let Some((prev, prev_ts)) = active.prev_dram_energy {
@@ -268,7 +369,7 @@ impl PawnIoCpuTempProvider {
         }
 
         let cpu_count = std::thread::available_parallelism()
-            .map(|n| n.get().min(64))
+            .map(|n| n.get().min(usize::BITS as usize))
             .unwrap_or(1);
 
         let mut max_core: Option<f32> = None;
@@ -309,6 +410,39 @@ impl PawnIoCpuTempProvider {
             status,
         }
     }
+
+    fn sample_amd(active: &mut ActivePawnIo) -> CpuTempReading {
+        let tctl = active
+            .read_smn(SMN_AMD_F17H_THM_TCON_CUR_TMP)
+            .and_then(decode_amd_f17h_tctl);
+
+        let mut package_power_w = None;
+        if let Some(unit_j) = active.rapl_unit_j {
+            let now = Instant::now();
+            if let Some(pkg_msr) = active.read_msr(MSR_AMD_PKG_ENERGY_STATUS) {
+                let raw = pkg_msr as u32;
+                if let Some((prev, prev_ts)) = active.prev_pkg_energy {
+                    let dt = now.duration_since(prev_ts).as_secs_f64();
+                    package_power_w = rapl_power_watts(prev, raw, unit_j, dt);
+                }
+                active.prev_pkg_energy = Some((raw, now));
+            }
+        }
+
+        let status = if tctl.is_some() {
+            TempStatus::Ok
+        } else {
+            TempStatus::Unsupported
+        };
+
+        CpuTempReading {
+            package_temp_c: tctl,
+            max_core_temp_c: tctl,
+            package_power_w,
+            dram_power_w: None,
+            status,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -324,15 +458,30 @@ mod tests {
         assert_eq!(decode_therm_status(52u64 << 16, 100.0), None);
         let over_msr: u64 = (1u64 << 31) | (120u64 << 16);
         assert_eq!(decode_therm_status(over_msr, 100.0), None);
-        // Review I1: tj_max <= 0 or NaN must never return Some(0.0)
         assert_eq!(decode_therm_status(1u64 << 31, 0.0), None);
         assert_eq!(decode_therm_status(1u64 << 31, f32::NAN), None);
     }
 
     #[test]
-    fn test_embedded_intel_msr_blob_is_always_available() {
+    fn test_decode_amd_f17h_tctl_normal_and_range_sel() {
+        // 50°C without RANGE_SEL: 50 / 0.125 = 400 -> 400 << 21
+        assert_eq!(decode_amd_f17h_tctl(400u32 << 21), Some(50.0));
+        // 50°C with RANGE_SEL (-49°C offset): (50 + 49) / 0.125 = 792 -> (792 << 21) | (1 << 19)
+        assert_eq!(
+            decode_amd_f17h_tctl((792u32 << 21) | (1u32 << 19)),
+            Some(50.0)
+        );
+        assert_eq!(decode_amd_f17h_tctl(0), None);
+        assert_eq!(decode_amd_f17h_tctl(u32::MAX), None);
+    }
+
+    #[test]
+    fn test_embedded_intel_and_amd_blobs_are_always_available() {
         assert!(EMBEDDED_INTEL_MSR.len() > 1000);
-        let text = String::from_utf8_lossy(EMBEDDED_INTEL_MSR);
-        assert!(text.contains("ioctl_read_msr"));
+        assert!(String::from_utf8_lossy(EMBEDDED_INTEL_MSR).contains("ioctl_read_msr"));
+        assert!(EMBEDDED_AMD_FAM17.len() > 1000);
+        let amd_str = String::from_utf8_lossy(EMBEDDED_AMD_FAM17);
+        assert!(amd_str.contains("ioctl_read_smn"));
+        assert!(amd_str.contains("ioctl_read_msr"));
     }
 }

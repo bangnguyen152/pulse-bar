@@ -22,6 +22,7 @@ pub struct UpdateStatus {
     pub current_sha256: String,
     pub latest_version: Option<String>,
     pub latest_built_at: Option<String>,
+    pub latest_sha256: Option<String>,
     pub notes: Option<String>,
     pub has_update: bool,
     pub source_dir: String,
@@ -134,12 +135,92 @@ pub fn resolve_update_exe(update_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+pub fn is_http_url(source: &str) -> bool {
+    let s = source.trim().to_ascii_lowercase();
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+pub fn build_remote_urls(base_url: &str) -> (String, String) {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    (
+        format!("{trimmed}/manifest.json"),
+        format!("{trimmed}/PulseBar.exe"),
+    )
+}
+
+fn fetch_remote_text(url: &str) -> Option<String> {
+    let q = ps_single_quote(url);
+    let cmd = format!(
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         $r = Invoke-WebRequest -Uri {q} -UseBasicParsing -TimeoutSec 12 -Headers @{{'User-Agent'='PulseBar-Updater'}}; \
+         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Write-Output $r.Content"
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        None
+    }
+}
+
+pub fn download_remote_exe(url: &str, dest: &Path) -> Result<(), String> {
+    let q_url = ps_single_quote(url);
+    let q_dst = ps_single_quote(&dest.to_string_lossy());
+    let cmd = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         Invoke-WebRequest -Uri {q_url} -OutFile {q_dst} -UseBasicParsing -TimeoutSec 120 -Headers @{{'User-Agent'='PulseBar-Updater'}}"
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Không chạy được tiến trình tải cập nhật: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Tải bản cập nhật thất bại: {}", err.trim()));
+    }
+    Ok(())
+}
+
 pub fn check_for_update(
     current_exe: &Path,
     current_version: &str,
-    update_dir: &Path,
+    update_source: &str,
 ) -> UpdateStatus {
     let current_sha = compute_file_sha256(current_exe).unwrap_or_default();
+
+    if is_http_url(update_source) {
+        let (manifest_url, _exe_url) = build_remote_urls(update_source);
+        let manifest = fetch_remote_text(&manifest_url)
+            .and_then(|s| serde_json::from_str::<UpdateManifest>(&s).ok());
+        let remote_sha = manifest
+            .as_ref()
+            .map(|m| m.sha256.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let has_update = manifest.is_some()
+            && !remote_sha.is_empty()
+            && !current_sha.is_empty()
+            && remote_sha != current_sha;
+
+        return UpdateStatus {
+            current_version: current_version.to_string(),
+            current_sha256: current_sha,
+            latest_version: manifest.as_ref().map(|m| m.version.clone()),
+            latest_built_at: manifest.as_ref().map(|m| m.built_at.clone()),
+            latest_sha256: (!remote_sha.is_empty()).then_some(remote_sha),
+            notes: manifest.as_ref().map(|m| m.notes.clone()),
+            has_update,
+            source_dir: update_source.trim().to_string(),
+        };
+    }
+
+    let update_dir = Path::new(update_source.trim());
     let manifest = std::fs::read_to_string(update_dir.join("manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<UpdateManifest>(&s).ok());
@@ -167,23 +248,62 @@ pub fn check_for_update(
         current_sha256: current_sha,
         latest_version: manifest.as_ref().map(|m| m.version.clone()),
         latest_built_at: manifest.as_ref().map(|m| m.built_at.clone()),
+        latest_sha256: (!source_sha.is_empty()).then_some(source_sha),
         notes: manifest.as_ref().map(|m| m.notes.clone()),
         has_update,
         source_dir: update_dir.to_string_lossy().to_string(),
     }
 }
 
+pub fn prepare_update_binary(
+    update_source: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(PathBuf, bool), String> {
+    if is_http_url(update_source) {
+        let (_manifest_url, exe_url) = build_remote_urls(update_source);
+        let temp_exe = std::env::temp_dir().join(format!("pulsebar_dl_{}.exe", std::process::id()));
+        download_remote_exe(&exe_url, &temp_exe)?;
+        if let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+            let actual = compute_file_sha256(&temp_exe).unwrap_or_default();
+            if actual != exp.trim().to_ascii_lowercase() {
+                let _ = std::fs::remove_file(&temp_exe);
+                return Err(
+                    "File tải về không khớp mã SHA-256 (có thể lỗi mạng), đã huỷ cập nhật."
+                        .to_string(),
+                );
+            }
+        }
+        return Ok((temp_exe, true));
+    }
+
+    let update_dir = Path::new(update_source.trim());
+    let Some(source_exe) = resolve_update_exe(update_dir) else {
+        return Err("Không tìm thấy file PulseBar.exe bản mới trong thư mục cập nhật.".to_string());
+    };
+    Ok((source_exe, false))
+}
+
 fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-pub fn build_self_update_script(pid: u32, source_exe: &Path, target_exe: &Path) -> String {
+pub fn build_self_update_script(
+    pid: u32,
+    source_exe: &Path,
+    target_exe: &Path,
+    cleanup_source: bool,
+) -> String {
     let src = ps_single_quote(&source_exe.to_string_lossy());
     let dst = ps_single_quote(&target_exe.to_string_lossy());
     let work_dir = target_exe
         .parent()
         .map(|p| ps_single_quote(&p.to_string_lossy()))
         .unwrap_or_else(|| "'.'".to_string());
+    let cleanup_line = if cleanup_source {
+        format!("Remove-Item -LiteralPath {src} -Force -ErrorAction SilentlyContinue\n")
+    } else {
+        String::new()
+    };
 
     format!(
         r#"$ErrorActionPreference = 'SilentlyContinue'
@@ -202,18 +322,22 @@ for ($j = 0; $j -lt 15; $j++) {{
         Start-Sleep -Milliseconds 200
     }}
 }}
-Start-Process -FilePath {dst} -WorkingDirectory {work_dir}
+{cleanup_line}Start-Process -FilePath {dst} -WorkingDirectory {work_dir}
 Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 "#
     )
 }
 
-pub fn launch_self_update(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
+pub fn launch_self_update(
+    source_exe: &Path,
+    target_exe: &Path,
+    cleanup_source: bool,
+) -> Result<(), String> {
     if !source_exe.is_file() {
         return Err("Không tìm thấy file PulseBar.exe bản mới trong thư mục cập nhật.".to_string());
     }
     let pid = std::process::id();
-    let script = build_self_update_script(pid, source_exe, target_exe);
+    let script = build_self_update_script(pid, source_exe, target_exe, cleanup_source);
     let script_path = std::env::temp_dir().join(format!("pulsebar_self_update_{pid}.ps1"));
     std::fs::write(&script_path, script)
         .map_err(|e| format!("Không tạo được script cập nhật tạm: {e}"))?;
@@ -261,7 +385,8 @@ mod tests {
         let nxt = upd_dir.join("PulseBar.exe");
         fs::write(&cur, b"old-binary-v1").unwrap();
         fs::write(&nxt, b"old-binary-v1").unwrap();
-        let st_same = check_for_update(&cur, "1.0.0", &upd_dir);
+        let upd_str = upd_dir.to_string_lossy().to_string();
+        let st_same = check_for_update(&cur, "1.0.0", &upd_str);
         assert!(!st_same.has_update);
 
         fs::write(&nxt, b"new-binary-v1.1").unwrap();
@@ -270,7 +395,7 @@ mod tests {
             r#"{"version":"1.1.0","built_at":"2026-12-20 19:30","notes":"Bản mới"}"#,
         )
         .unwrap();
-        let st_new = check_for_update(&cur, "1.0.0", &upd_dir);
+        let st_new = check_for_update(&cur, "1.0.0", &upd_str);
         assert!(st_new.has_update);
         assert_eq!(st_new.latest_version.as_deref(), Some("1.1.0"));
 
@@ -281,9 +406,19 @@ mod tests {
     fn test_build_self_update_script_handles_paths_with_spaces_and_quotes() {
         let src = Path::new(r"C:\My Updates\PulseBar.exe");
         let dst = Path::new(r"C:\Users\O'Neil\PulseBar\PulseBar.exe");
-        let script = build_self_update_script(4321, src, dst);
+        let script = build_self_update_script(4321, src, dst, true);
         assert!(script.contains("$oldPid = 4321"));
         assert!(script.contains("'C:\\My Updates\\PulseBar.exe'"));
         assert!(script.contains("'C:\\Users\\O''Neil\\PulseBar\\PulseBar.exe'"));
+        assert!(script.contains("Remove-Item -LiteralPath 'C:\\My Updates\\PulseBar.exe'"));
+    }
+
+    #[test]
+    fn test_remote_url_detection_and_formatting() {
+        assert!(is_http_url("https://github.com/user/pulse-bar/releases/latest/download/"));
+        assert!(!is_http_url(r"C:\Tools\PulseBar\updates"));
+        let (m, e) = build_remote_urls("https://github.com/user/pulse-bar/releases/latest/download/");
+        assert_eq!(m, "https://github.com/user/pulse-bar/releases/latest/download/manifest.json");
+        assert_eq!(e, "https://github.com/user/pulse-bar/releases/latest/download/PulseBar.exe");
     }
 }

@@ -99,6 +99,7 @@ const inpCustomVnd = document.getElementById("inp-custom-vnd") as HTMLInputEleme
 const inpPsuW = document.getElementById("inp-psu-w") as HTMLInputElement;
 const selPsuRating = document.getElementById("sel-psu-rating") as HTMLSelectElement;
 const inpAutostart = document.getElementById("inp-autostart") as HTMLInputElement;
+const inpUpdateSource = document.getElementById("inp-update-source") as HTMLInputElement;
 const settingsToast = document.getElementById("settings-toast") as HTMLDivElement;
 const btnReanchor = document.getElementById("btn-reanchor") as HTMLButtonElement;
 const btnExit = document.getElementById("btn-exit") as HTMLButtonElement;
@@ -520,6 +521,7 @@ function syncSettingsUi(): void {
   inpPsuW.value = String(config.psu_watts);
   selPsuRating.value = config.psu_rating;
   inpAutostart.checked = config.autostart;
+  inpUpdateSource.value = config.update_dir ?? "";
 }
 
 async function savePatch(patch: Partial<AppConfig>): Promise<void> {
@@ -656,6 +658,12 @@ btnResetEnergy.addEventListener("click", async () => {
 
 inpAutostart.addEventListener("change", () => {
   void savePatch({ autostart: inpAutostart.checked });
+});
+
+inpUpdateSource.addEventListener("change", () => {
+  void savePatch({ update_dir: inpUpdateSource.value.trim() }).then(() =>
+    refreshUpdateStatus(true)
+  );
 });
 
 btnReanchor.addEventListener("click", () => {
