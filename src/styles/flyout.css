@@ -321,7 +321,7 @@ html[data-theme="light"] .update-btn.has-update {
 }
 
 .semi-main {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
   text-anchor: middle;
   fill: var(--text-primary);
@@ -329,20 +329,20 @@ html[data-theme="light"] .update-btn.has-update {
 }
 
 .semi-sub {
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
   text-anchor: middle;
   fill: var(--text-secondary);
 }
 
 .gauge-title {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
   margin-top: 2px;
 }
 
 .gauge-hw {
-  font-size: 10.5px;
+  font-size: 9.5px;
   color: var(--text-secondary);
   max-width: 100%;
   overflow: hidden;
@@ -371,7 +371,7 @@ html[data-theme="light"] .update-btn.has-update {
 .bar-meta {
   display: flex;
   justify-content: space-between;
-  font-size: 11.5px;
+  font-size: 10.5px;
   color: var(--text-secondary);
 }
 
@@ -398,7 +398,7 @@ html[data-theme="light"] .update-btn.has-update {
 .detail-footer {
   display: flex;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: 10px;
   color: var(--text-secondary);
   padding-top: 4px;
   border-top: 1px solid var(--card-border);
@@ -467,7 +467,7 @@ html[data-theme="light"] .history-chip {
 }
 
 .power-breakdown {
-  font-size: 10.5px;
+  font-size: 9.5px;
   color: var(--text-secondary);
 }
 
@@ -495,7 +495,7 @@ html[data-theme="light"] .history-chip {
 }
 
 .power-stat-vnd {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
   color: var(--text-primary);
   white-space: nowrap;
@@ -504,13 +504,13 @@ html[data-theme="light"] .history-chip {
 }
 
 .power-stat-kwh {
-  font-size: 9.8px;
+  font-size: 9.2px;
   color: var(--text-secondary);
   white-space: nowrap;
 }
 
 .power-foot {
-  font-size: 10px;
+  font-size: 9.5px;
   color: var(--text-muted);
 }
 
@@ -662,7 +662,7 @@ html[data-theme="light"] .history-chip {
 
 .history-note code {
   color: var(--text-primary);
-  font-family: Consolas, monospace;
+  font-family: var(--font-sans);
 }
 
 /* Thermal Legend */

@@ -1,6 +1,6 @@
 [package]
 name = "pulse-bar"
-version = "1.2.1"
+version = "1.2.2"
 description = "PulseBar — Giám sát CPU, RAM, GPU trên thanh Taskbar Windows 11"
 authors = ["PulseBar"]
 edition = "2021"
