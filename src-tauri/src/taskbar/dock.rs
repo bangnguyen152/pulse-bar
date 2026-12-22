@@ -15,10 +15,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowExW, FindWindowW, GetAncestor, GetMessageW, GetWindow,
     GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, TranslateMessage, EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER,
-    EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
-    GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, HWND_TOPMOST, MSG, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WINEVENT_OUTOFCONTEXT,
+    SetWindowPos, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_FOCUS,
+    EVENT_OBJECT_REORDER, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_CAPTUREEND,
+    EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST,
 };
@@ -373,16 +374,39 @@ pub fn ensure_bar_above_taskbar(bar_hwnd_raw: isize) -> bool {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+        // On Windows 11, after Start/Search raises Shell_TrayWnd, a plain HWND_TOPMOST call on an
+        // already-topmost window can be ignored by win32k. Detaching with SWP_NOREDRAW and
+        // immediately re-inserting HWND_TOPMOST forces it strictly above Shell_TrayWnd.
         if !is_hwnd_above_target(bar_hwnd, taskbar_hwnd) {
             let _ = SetWindowPos(
                 bar_hwnd,
-                HWND_TOP,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+            let _ = SetWindowPos(
+                bar_hwnd,
+                HWND_TOPMOST,
                 0,
                 0,
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+            if !is_hwnd_above_target(bar_hwnd, taskbar_hwnd) {
+                let _ = SetWindowPos(
+                    bar_hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
         true
     }
@@ -449,13 +473,15 @@ unsafe extern "system" fn zorder_win_event_proc(
         || event == EVENT_SYSTEM_FOREGROUND
         || event == EVENT_SYSTEM_CAPTURESTART
         || event == EVENT_SYSTEM_CAPTUREEND
+        || event == EVENT_OBJECT_CLOAKED
+        || event == EVENT_OBJECT_UNCLOAKED
     {
         arm_zorder_settle_burst();
     }
 }
 
 /// Spawns a lightweight Win32 WinEvent hook thread that keeps PulseBar continuously
-/// above `Shell_TrayWnd` (< 1 ms reaction on taskbar clicks, zero polling when idle).
+/// above `Shell_TrayWnd` (< 1 ms reaction on taskbar clicks and Start/Search dismiss).
 pub fn spawn_taskbar_zorder_guard() {
     if ZORDER_GUARD_STARTED.swap(true, Ordering::SeqCst) {
         return;
@@ -474,6 +500,16 @@ pub fn spawn_taskbar_zorder_guard() {
         let _h2 = SetWinEventHook(
             EVENT_OBJECT_REORDER,
             EVENT_OBJECT_FOCUS,
+            None,
+            Some(zorder_win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        // Catch Windows 11 UWP Start Menu / Search cloaking & uncloaking immediately
+        let _h3 = SetWinEventHook(
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
             None,
             Some(zorder_win_event_proc),
             0,

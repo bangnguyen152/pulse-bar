@@ -54,7 +54,18 @@ fn is_shell_process_name(exe_name: &str) -> bool {
     )
 }
 
-unsafe fn query_window_process_exe_name(hwnd: HWND) -> Option<String> {
+fn is_shell_process_path(full_path: &str) -> bool {
+    let lower = full_path.to_ascii_lowercase();
+    if lower.contains("\\windows\\systemapps\\")
+        || lower.contains("\\windows\\immersivecontrolpanel\\")
+    {
+        return true;
+    }
+    let exe_name = lower.rsplit('\\').next().unwrap_or(lower.as_str());
+    is_shell_process_name(exe_name)
+}
+
+unsafe fn query_window_process_path(hwnd: HWND) -> Option<String> {
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 {
@@ -74,8 +85,7 @@ unsafe fn query_window_process_exe_name(hwnd: HWND) -> Option<String> {
     if !ok || len == 0 {
         return None;
     }
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
-    full.rsplit('\\').next().map(|s| s.to_string())
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 pub fn is_primary_fullscreen(own_hwnds: &[isize]) -> bool {
@@ -98,8 +108,8 @@ pub fn is_primary_fullscreen(own_hwnds: &[isize]) -> bool {
             }
         }
 
-        if let Some(exe_name) = query_window_process_exe_name(fg) {
-            if is_shell_process_name(&exe_name) {
+        if let Some(exe_path) = query_window_process_path(fg) {
+            if is_shell_process_path(&exe_path) {
                 return false;
             }
         }
@@ -151,5 +161,7 @@ mod tests {
         assert!(!is_shell_process_name("Valorant-Win64-Shipping.exe"));
         assert!(is_shell_class("XamlExplorerHostIslandWindow_WASDK"));
         assert!(is_shell_class("WinUIDesktopWin32WindowClass"));
+        assert!(is_shell_process_path(r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe"));
+        assert!(!is_shell_process_path(r"C:\Program Files\Game\Game.exe"));
     }
 }
