@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW,
     SetWindowPos, TranslateMessage, EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER,
     EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
-    GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, MSG, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_SHOWWINDOW, WINEVENT_OUTOFCONTEXT,
+    GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, HWND_TOPMOST, MSG, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST,
 };
@@ -339,9 +339,16 @@ unsafe fn is_hwnd_above_target(bar_hwnd: HWND, target_hwnd: HWND) -> bool {
     false
 }
 
+pub fn is_bar_window_visible(bar_hwnd_raw: isize) -> bool {
+    if bar_hwnd_raw == 0 {
+        return false;
+    }
+    unsafe { IsWindowVisible(HWND(bar_hwnd_raw as *mut _)).as_bool() }
+}
+
 /// Raises the bar strictly above `Shell_TrayWnd` using Z-order-only flags
-/// (`SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING`) ONLY when
-/// it has actually dropped below the taskbar. Returns `true` if a raise occurred.
+/// (`SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE`) ONLY when it has actually
+/// dropped below the taskbar. Returns `true` if a raise occurred.
 pub fn ensure_bar_above_taskbar(bar_hwnd_raw: isize) -> bool {
     if bar_hwnd_raw == 0 {
         return false;
@@ -364,8 +371,19 @@ pub fn ensure_bar_above_taskbar(bar_hwnd_raw: isize) -> bool {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+        if !is_hwnd_above_target(bar_hwnd, taskbar_hwnd) {
+            let _ = SetWindowPos(
+                bar_hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         true
     }
 }
@@ -389,10 +407,10 @@ unsafe fn is_taskbar_hwnd(hwnd: HWND) -> bool {
 }
 
 fn arm_zorder_settle_burst() {
-    SETTLE_TICKS_LEFT.with(|ticks| ticks.set(10));
+    SETTLE_TICKS_LEFT.with(|ticks| ticks.set(16));
     SETTLE_TIMER_ID.with(|tid| {
         if tid.get() == 0 {
-            let new_id = unsafe { SetTimer(None, 0, 10, None) };
+            let new_id = unsafe { SetTimer(None, 0, 15, None) };
             tid.set(new_id);
         }
     });

@@ -1,12 +1,16 @@
 use crate::taskbar::dock::{query_primary_monitor_and_work_area, PixelRect};
-use windows::core::w;
-use windows::Win32::Foundation::RECT;
+use windows::core::{w, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible,
 };
 
 pub fn is_rect_fullscreen(wnd: PixelRect, monitor: PixelRect) -> bool {
@@ -26,8 +30,52 @@ fn is_shell_class(class_name: &str) -> bool {
             | "NotifyIconOverflowWindow"
             | "TopLevelWindowForOverflowXamlIsland"
             | "XamlExplorerHostIslandWindow"
+            | "XamlExplorerHostIslandWindow_WASDK"
+            | "WinUIDesktopWin32WindowClass"
+            | "Xaml_WindowedPopupClass"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "Wnd_StartFeed"
             | "Windows.UI.Core.CoreWindow"
     )
+}
+
+fn is_shell_process_name(exe_name: &str) -> bool {
+    matches!(
+        exe_name.to_ascii_lowercase().as_str(),
+        "explorer.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "shellexperiencehost.exe"
+            | "shellhost.exe"
+            | "microsoftstartfeedprovider.exe"
+            | "widgets.exe"
+            | "textinputhost.exe"
+    )
+}
+
+unsafe fn query_window_process_exe_name(hwnd: HWND) -> Option<String> {
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(handle);
+    if !ok || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    full.rsplit('\\').next().map(|s| s.to_string())
 }
 
 pub fn is_primary_fullscreen(own_hwnds: &[isize]) -> bool {
@@ -46,6 +94,12 @@ pub fn is_primary_fullscreen(own_hwnds: &[isize]) -> bool {
         if len > 0 {
             let cls = String::from_utf16_lossy(&cls_buf[..len]);
             if is_shell_class(&cls) {
+                return false;
+            }
+        }
+
+        if let Some(exe_name) = query_window_process_exe_name(fg) {
+            if is_shell_process_name(&exe_name) {
                 return false;
             }
         }
@@ -87,5 +141,15 @@ mod tests {
         assert!(is_rect_fullscreen(monitor, monitor));
         let maximized = PixelRect { left: 0, top: 0, right: 1920, bottom: 1032 };
         assert!(!is_rect_fullscreen(maximized, monitor));
+    }
+
+    #[test]
+    fn test_shell_start_and_search_processes_are_never_fullscreen() {
+        assert!(is_shell_process_name("StartMenuExperienceHost.exe"));
+        assert!(is_shell_process_name("SearchHost.exe"));
+        assert!(is_shell_process_name("EXPLORER.EXE"));
+        assert!(!is_shell_process_name("Valorant-Win64-Shipping.exe"));
+        assert!(is_shell_class("XamlExplorerHostIslandWindow_WASDK"));
+        assert!(is_shell_class("WinUIDesktopWin32WindowClass"));
     }
 }

@@ -19,9 +19,9 @@ use crate::sensors::ram::read_ram_metrics;
 use crate::sensors::{CpuMetrics, GpuMetrics, GpuStatus, TelemetrySnapshot, TempStatus};
 use crate::taskbar::dock::{
     apply_bar_window_styles, apply_flyout_window_styles, compute_current_bar_placement,
-    compute_flyout_rect, ensure_bar_above_taskbar, position_bar_hwnd, position_flyout_hwnd,
-    query_primary_monitor_and_work_area, spawn_taskbar_zorder_guard, sync_bar_zorder_state,
-    BarPlacement, PixelRect,
+    compute_flyout_rect, ensure_bar_above_taskbar, is_bar_window_visible, position_bar_hwnd,
+    position_flyout_hwnd, query_primary_monitor_and_work_area, spawn_taskbar_zorder_guard,
+    sync_bar_zorder_state, BarPlacement, PixelRect,
 };
 use crate::taskbar::fullscreen::is_primary_fullscreen;
 use crate::taskbar::theme::resolve_is_dark_theme;
@@ -709,7 +709,7 @@ fn spawn_background_loops(app: AppHandle, state: Arc<AppState>) {
 
                 sync_bar_zorder_state(hwnd, next_vis);
 
-                if changed || prev_vis != next_vis {
+                if changed || prev_vis != next_vis || (next_vis && !is_bar_window_visible(hwnd)) {
                     if let Ok(mut guard) = state_d.last_bar_rect.lock() {
                         *guard = Some(placed.rect);
                     }
