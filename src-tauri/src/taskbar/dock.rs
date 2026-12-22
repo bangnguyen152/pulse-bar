@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -8,15 +10,29 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
-    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    DispatchMessageW, FindWindowExW, FindWindowW, GetAncestor, GetMessageW, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, TranslateMessage, EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER,
+    EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
+    GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, MSG, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_SHOWWINDOW, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
 
 const DWMSBT_TRANSIENTWINDOW: i32 = 3; // Windows 11 Acrylic backdrop
+
+static ZORDER_BAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static ZORDER_BAR_VISIBLE: AtomicBool = AtomicBool::new(false);
+static ZORDER_GUARD_STARTED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static SETTLE_TIMER_ID: Cell<usize> = const { Cell::new(0) };
+    static SETTLE_TICKS_LEFT: Cell<u8> = const { Cell::new(0) };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelRect {
@@ -304,6 +320,178 @@ pub fn position_bar_hwnd(hwnd_raw: isize, placement: BarPlacement, force_hide: b
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
+}
+
+/// Checks if `bar_hwnd` is already strictly above `target_hwnd` in the Win32 Z-order
+/// by walking upward (`GW_HWNDPREV`) from `target_hwnd`. Only visits topmost windows
+/// above the taskbar (typically 1-10 iterations).
+unsafe fn is_hwnd_above_target(bar_hwnd: HWND, target_hwnd: HWND) -> bool {
+    let mut cur = GetWindow(target_hwnd, GW_HWNDPREV).unwrap_or_default();
+    for _ in 0..128 {
+        if cur.0.is_null() {
+            return false;
+        }
+        if cur == bar_hwnd {
+            return true;
+        }
+        cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+    }
+    false
+}
+
+/// Raises the bar strictly above `Shell_TrayWnd` using Z-order-only flags
+/// (`SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING`) ONLY when
+/// it has actually dropped below the taskbar. Returns `true` if a raise occurred.
+pub fn ensure_bar_above_taskbar(bar_hwnd_raw: isize) -> bool {
+    if bar_hwnd_raw == 0 {
+        return false;
+    }
+    let bar_hwnd = HWND(bar_hwnd_raw as *mut _);
+    unsafe {
+        if !IsWindowVisible(bar_hwnd).as_bool() {
+            return false;
+        }
+        let Ok(taskbar_hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return false;
+        };
+        if is_hwnd_above_target(bar_hwnd, taskbar_hwnd) {
+            return false;
+        }
+        let _ = SetWindowPos(
+            bar_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+        );
+        true
+    }
+}
+
+pub fn sync_bar_zorder_state(bar_hwnd_raw: isize, visible: bool) {
+    ZORDER_BAR_HWND.store(bar_hwnd_raw, Ordering::Release);
+    ZORDER_BAR_VISIBLE.store(visible, Ordering::Release);
+}
+
+unsafe fn is_taskbar_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let Ok(taskbar_hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+        return false;
+    };
+    if hwnd == taskbar_hwnd {
+        return true;
+    }
+    GetAncestor(hwnd, GA_ROOT) == taskbar_hwnd
+}
+
+fn arm_zorder_settle_burst() {
+    SETTLE_TICKS_LEFT.with(|ticks| ticks.set(10));
+    SETTLE_TIMER_ID.with(|tid| {
+        if tid.get() == 0 {
+            let new_id = unsafe { SetTimer(None, 0, 10, None) };
+            tid.set(new_id);
+        }
+    });
+}
+
+unsafe extern "system" fn zorder_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if !ZORDER_BAR_VISIBLE.load(Ordering::Acquire) {
+        return;
+    }
+    let bar_raw = ZORDER_BAR_HWND.load(Ordering::Acquire);
+    if bar_raw == 0 {
+        return;
+    }
+
+    let taskbar_event = is_taskbar_hwnd(hwnd);
+
+    // Never fight a newly focused fullscreen app/game on the primary monitor
+    if event == EVENT_SYSTEM_FOREGROUND
+        && !taskbar_event
+        && crate::taskbar::fullscreen::is_primary_fullscreen(&[bar_raw])
+    {
+        return;
+    }
+
+    let raised = ensure_bar_above_taskbar(bar_raw);
+    if raised
+        || taskbar_event
+        || event == EVENT_SYSTEM_FOREGROUND
+        || event == EVENT_SYSTEM_CAPTURESTART
+        || event == EVENT_SYSTEM_CAPTUREEND
+    {
+        arm_zorder_settle_burst();
+    }
+}
+
+/// Spawns a lightweight Win32 WinEvent hook thread that keeps PulseBar continuously
+/// above `Shell_TrayWnd` (< 1 ms reaction on taskbar clicks, zero polling when idle).
+pub fn spawn_taskbar_zorder_guard() {
+    if ZORDER_GUARD_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| unsafe {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let _h1 = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_CAPTUREEND,
+            None,
+            Some(zorder_win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        let _h2 = SetWinEventHook(
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_FOCUS,
+            None,
+            Some(zorder_win_event_proc),
+            0,
+            0,
+            flags,
+        );
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_TIMER {
+                let visible = ZORDER_BAR_VISIBLE.load(Ordering::Acquire);
+                let bar_raw = ZORDER_BAR_HWND.load(Ordering::Acquire);
+                if visible && bar_raw != 0 {
+                    let _ = ensure_bar_above_taskbar(bar_raw);
+                }
+                let stop = !visible
+                    || SETTLE_TICKS_LEFT.with(|t| {
+                        let rem = t.get().saturating_sub(1);
+                        t.set(rem);
+                        rem == 0
+                    });
+                if stop {
+                    SETTLE_TIMER_ID.with(|tid| {
+                        let id = tid.get();
+                        if id != 0 {
+                            let _ = KillTimer(None, id);
+                            tid.set(0);
+                        }
+                    });
+                }
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
 }
 
 pub fn position_flyout_hwnd(hwnd_raw: isize, rect: PixelRect) {

@@ -19,8 +19,9 @@ use crate::sensors::ram::read_ram_metrics;
 use crate::sensors::{CpuMetrics, GpuMetrics, GpuStatus, TelemetrySnapshot, TempStatus};
 use crate::taskbar::dock::{
     apply_bar_window_styles, apply_flyout_window_styles, compute_current_bar_placement,
-    compute_flyout_rect, position_bar_hwnd, position_flyout_hwnd,
-    query_primary_monitor_and_work_area, BarPlacement, PixelRect,
+    compute_flyout_rect, ensure_bar_above_taskbar, position_bar_hwnd, position_flyout_hwnd,
+    query_primary_monitor_and_work_area, spawn_taskbar_zorder_guard, sync_bar_zorder_state,
+    BarPlacement, PixelRect,
 };
 use crate::taskbar::fullscreen::is_primary_fullscreen;
 use crate::taskbar::theme::resolve_is_dark_theme;
@@ -417,11 +418,13 @@ pub fn reanchor_bar_impl(app: &AppHandle) {
         let hide = user_hidden || fullscreen || !placed.visible;
         position_bar_hwnd(hwnd.0 as isize, placed, hide);
         let vis = !hide;
+        sync_bar_zorder_state(hwnd.0 as isize, vis);
         if state.bar_visible.swap(vis, Ordering::SeqCst) != vis {
             emit_visibility(app, "bar", vis);
         }
     } else {
         let _ = bar.hide();
+        sync_bar_zorder_state(hwnd.0 as isize, false);
         if state.bar_visible.swap(false, Ordering::SeqCst) {
             emit_visibility(app, "bar", false);
         }
@@ -704,13 +707,17 @@ fn spawn_background_loops(app: AppHandle, state: Arc<AppState>) {
                 let prev_vis = state_d.bar_visible.load(Ordering::SeqCst);
                 let next_vis = !hide;
 
-                // Periodically re-assert Z-order every ~1.5s when visible so clicking taskbar never buries bar
-                if changed || prev_vis != next_vis || (next_vis && tick_count % 5 == 0) {
+                sync_bar_zorder_state(hwnd, next_vis);
+
+                if changed || prev_vis != next_vis {
                     if let Ok(mut guard) = state_d.last_bar_rect.lock() {
                         *guard = Some(placed.rect);
                     }
                     position_bar_hwnd(hwnd, placed, hide);
                     last_placement = Some(placed);
+                } else if next_vis {
+                    // Only re-assert Z-order (without moving/resizing/repainting) if actually buried
+                    let _ = ensure_bar_above_taskbar(hwnd);
                 }
 
                 if state_d.bar_visible.swap(next_vis, Ordering::SeqCst) != next_vis {
@@ -719,6 +726,9 @@ fn spawn_background_loops(app: AppHandle, state: Arc<AppState>) {
             } else if let Some(bar_win) = app_d.get_webview_window("bar") {
                 // Explorer restarted or taskbar temporarily hidden -> hide bar cleanly
                 let _ = bar_win.hide();
+                if let Some(hwnd) = bar_hwnd {
+                    sync_bar_zorder_state(hwnd, false);
+                }
                 last_placement = None;
                 if state_d.bar_visible.swap(false, Ordering::SeqCst) {
                     emit_visibility(&app_d, "bar", false);
@@ -828,6 +838,7 @@ pub fn run() {
 
             tray::setup_tray(&handle)?;
             reanchor_bar_impl(&handle);
+            spawn_taskbar_zorder_guard();
             spawn_background_loops(handle, state);
 
             Ok(())
