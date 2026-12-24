@@ -1,7 +1,7 @@
 export type SnowDensity = "off" | "light" | "normal" | "heavy";
 export type MotionMode = "monitor_fps" | "eco";
 export type ThemeMode = "auto" | "dark" | "light";
-export type TempStatus = "ok" | "missing_pawnio" | "not_elevated" | "unsupported";
+export type TempStatus = "ok" | "missing_pawnio" | "sensor_off" | "waiting" | "unsupported";
 export type GpuStatus = "ok" | "unavailable";
 export type PsuRating = "standard" | "bronze230v" | "gold" | "platinum";
 export type EvnTariffMode =
@@ -27,17 +27,15 @@ export interface AppConfig {
   base_system_w: number;
   evn_tariff: EvnTariffMode;
   custom_vnd_per_kwh: number;
-  update_dir: string;
+  check_updates: boolean;
 }
 
 export interface UpdateStatus {
+  state: "up_to_date" | "available" | "failed";
   current_version: string;
-  current_sha256: string;
   latest_version: string | null;
-  latest_built_at: string | null;
   notes: string | null;
-  has_update: boolean;
-  source_dir: string;
+  error: string | null;
 }
 
 export interface CpuMetrics {
@@ -66,7 +64,7 @@ export interface GpuMetrics {
   status: GpuStatus;
 }
 
-export interface PeriodEnergyItem {
+export interface EnergyItem {
   key: string;
   label: string;
   kwh: number;
@@ -90,9 +88,6 @@ export interface PowerMetrics {
   year_vnd: number;
   effective_vnd_per_kwh: number;
   tariff_label: string;
-  daily_history: PeriodEnergyItem[];
-  monthly_history: PeriodEnergyItem[];
-  yearly_history: PeriodEnergyItem[];
 }
 
 export interface TelemetrySnapshot {
@@ -103,7 +98,37 @@ export interface TelemetrySnapshot {
   power: PowerMetrics;
 }
 
+export interface EnergyHistory {
+  daily: EnergyItem[];
+  monthly: EnergyItem[];
+  yearly: EnergyItem[];
+}
+
+/** Load in percent, oldest first. */
+export interface RecentLoad {
+  cpu: number[];
+  ram: number[];
+  gpu: number[];
+}
+
 export interface VisibilityPayload {
   window: "bar" | "flyout";
   visible: boolean;
 }
+
+export const DEFAULT_CONFIG: AppConfig = {
+  snow_density: "normal",
+  motion_mode: "monitor_fps",
+  nudge_px: 0,
+  refresh_ms: 1000,
+  warn_temp_c: 70,
+  hot_temp_c: 85,
+  theme: "auto",
+  autostart: false,
+  psu_watts: 750,
+  psu_rating: "bronze230v",
+  base_system_w: 28,
+  evn_tariff: "tier3",
+  custom_vnd_per_kwh: 3126,
+  check_updates: true,
+};

@@ -1,5 +1,30 @@
 # Lịch sử phiên bản PulseBar
 
+## v1.3.0 (2026-12-24)
+Giao diện mới dễ đọc hơn, nhẹ máy hơn nhiều, và PulseBar không còn chạy bằng quyền Admin.
+
+**Giao diện**
+- Bảng chi tiết xếp theo hàng: tên linh kiện, đường tải của khoảng một phút gần nhất, rồi tới nhiệt độ. Chữ to hơn, dùng font của Windows; JetBrains Mono chỉ còn dùng cho số.
+- Công suất cả máy tách thành CPU, GPU, phần còn lại và phần nguồn làm hao phí.
+- Bỏ các hiệu ứng phát sáng. Tuyết rơi vẫn còn và giữ nguyên mức bạn đã chọn.
+- Dùng được bằng bàn phím và trình đọc màn hình, tôn trọng cài đặt giảm chuyển động của Windows.
+- Thanh taskbar chỉ vẽ lại khi số thay đổi.
+
+**An toàn**
+- Chỉ một bộ đọc cảm biến nhỏ trong `Program Files` có quyền Admin. Phần còn lại chạy với quyền thường.
+- Ai đang bật tự khởi động ở bản cũ sẽ được chuyển sang cách mới trong lần chạy đầu.
+- Tự khởi động hoạt động cả khi laptop dùng pin và không còn bị Windows dừng sau 72 giờ.
+- Cập nhật tải thẳng từ GitHub qua HTTPS, không còn chạy script PowerShell. Bản mới không chạy được thì tự quay về bản cũ.
+- Bỏ mục tự chọn nguồn cập nhật.
+
+**Sửa lỗi**
+- `energy.json` hoặc `config.json` bị hỏng không còn làm mất dữ liệu: có bản sao lưu, và file hỏng được giữ lại.
+- Mất mạng thì báo mất mạng, không báo "đang dùng bản mới nhất". Bản cũ hơn không còn bị mời cập nhật.
+- Xoá lịch sử điện cần bấm hai lần và để lại một bản sao.
+
+## v1.2.1 đến v1.2.5
+Sửa lỗi thanh bị taskbar che và nhấp nháy, sửa bước mở lại sau khi cập nhật, nhúng font JetBrains Mono.
+
 ## v1.2.0 (2026-12-20)
 - **Hỗ trợ đầy đủ CPU & GPU AMD (chạy đa máy):**
   - Nhúng sẵn module PawnIO `AMDFamily17.bin` (Ryzen Zen 1–5): tự nhận diện CPU Intel hoặc AMD để đọc nhiệt độ Tctl/Tdie (SMN `0x59800`) và công suất gói RAPL (`0xC0010299`/`0xC001029B`).

@@ -1,5 +1,6 @@
 use crate::sensors::gpu_nvml::{shorten_gpu_name, GpuProvider};
 use crate::sensors::{GpuMetrics, GpuStatus};
+use crate::winutil::system_dir;
 use libloading::Library;
 use std::alloc::{alloc, Layout};
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -117,11 +118,8 @@ unsafe impl Send for AmdAdlGpuProvider {}
 
 impl AmdAdlGpuProvider {
     pub fn try_new() -> Option<Self> {
-        let lib = unsafe {
-            Library::new("atiadlxx.dll")
-                .or_else(|_| Library::new("C:\\Windows\\System32\\atiadlxx.dll"))
-                .ok()?
-        };
+        // Absolute system path only, see cpu_temp_pawnio.rs.
+        let lib = unsafe { Library::new(system_dir().join("atiadlxx.dll")).ok()? };
 
         unsafe {
             let create: libloading::Symbol<

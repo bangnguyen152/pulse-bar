@@ -72,29 +72,3 @@ export function ramColor(usagePct: number): string {
     [92, "#f43f5e"],
   ]);
 }
-
-export function systemHealthLabel(
-  cpuTemp: number | null,
-  gpuTemp: number | null,
-  warnTemp = 70,
-  hotTemp = 85
-): { text: string; color: string } {
-  const temps = [cpuTemp, gpuTemp].filter(
-    (v): v is number => v !== null && Number.isFinite(v)
-  );
-  if (temps.length === 0) {
-    return { text: "Đang theo dõi", color: "#38bdf8" };
-  }
-  const peak = Math.max(...temps);
-  const color = thermalColor(peak, warnTemp, hotTemp);
-  if (peak >= hotTemp) {
-    return { text: "Cảnh báo nhiệt cao", color };
-  }
-  if (peak >= warnTemp) {
-    return { text: "Đang tải cao", color };
-  }
-  if (peak >= 56) {
-    return { text: "Nhiệt độ ổn định", color };
-  }
-  return { text: "Hệ thống mát mẻ", color };
-}

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi" data-theme="dark">
+<html lang="vi" data-theme="dark" data-motion="on">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,42 +8,40 @@
     <link rel="stylesheet" href="/src/styles/bar.css" />
   </head>
   <body>
-    <button id="bar-root" class="bar-pill" type="button" title="PulseBar — Bấm để xem chi tiết">
-      <div class="metric-item" id="m-cpu">
+    <button id="bar-root" class="bar-pill" type="button" aria-label="PulseBar">
+      <span class="metric-item" id="m-cpu">
         <svg class="mini-ring" viewBox="0 0 28 28" aria-hidden="true">
           <circle class="ring-track" cx="14" cy="14" r="11" />
-          <circle class="ring-arc" id="arc-cpu" cx="14" cy="14" r="11" />
-          <text class="ring-letter" x="14" y="16.8">C</text>
+          <circle class="ring-arc" cx="14" cy="14" r="11" />
+          <text class="ring-letter" x="14" y="17.6">C</text>
         </svg>
-        <div class="metric-text tnum">
-          <div class="metric-top" id="val-cpu-temp">—°</div>
-          <div class="metric-sub" id="val-cpu-use">0%</div>
-        </div>
-      </div>
-
-      <div class="metric-item" id="m-ram">
+        <span class="metric-text num">
+          <span class="metric-top">–</span>
+          <span class="metric-sub">–</span>
+        </span>
+      </span>
+      <span class="metric-item" id="m-ram">
         <svg class="mini-ring" viewBox="0 0 28 28" aria-hidden="true">
           <circle class="ring-track" cx="14" cy="14" r="11" />
-          <circle class="ring-arc" id="arc-ram" cx="14" cy="14" r="11" />
-          <text class="ring-letter" x="14" y="16.8">R</text>
+          <circle class="ring-arc" cx="14" cy="14" r="11" />
+          <text class="ring-letter" x="14" y="17.6">R</text>
         </svg>
-        <div class="metric-text tnum">
-          <div class="metric-top" id="val-ram-use">0%</div>
-          <div class="metric-sub" id="val-ram-gb">0.0G</div>
-        </div>
-      </div>
-
-      <div class="metric-item" id="m-gpu">
+        <span class="metric-text num">
+          <span class="metric-top">–</span>
+          <span class="metric-sub">–</span>
+        </span>
+      </span>
+      <span class="metric-item" id="m-gpu">
         <svg class="mini-ring" viewBox="0 0 28 28" aria-hidden="true">
           <circle class="ring-track" cx="14" cy="14" r="11" />
-          <circle class="ring-arc" id="arc-gpu" cx="14" cy="14" r="11" />
-          <text class="ring-letter" x="14" y="16.8">G</text>
+          <circle class="ring-arc" cx="14" cy="14" r="11" />
+          <text class="ring-letter" x="14" y="17.6">G</text>
         </svg>
-        <div class="metric-text tnum">
-          <div class="metric-top" id="val-gpu-temp">—°</div>
-          <div class="metric-sub" id="val-gpu-use">0%</div>
-        </div>
-      </div>
+        <span class="metric-text num">
+          <span class="metric-top">–</span>
+          <span class="metric-sub">–</span>
+        </span>
+      </span>
     </button>
     <script type="module" src="/src/bar.ts"></script>
   </body>
