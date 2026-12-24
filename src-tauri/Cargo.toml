@@ -3,6 +3,7 @@ name = "pulse-bar"
 version = "1.3.0"
 description = "PulseBar — Giám sát CPU, RAM, GPU trên thanh Taskbar Windows 11"
 authors = ["PulseBar"]
+license = "MIT"
 edition = "2021"
 
 [lib]

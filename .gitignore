@@ -4,4 +4,6 @@ dist-portable/
 src-tauri/target/
 config.json
 energy.json
+energy.*.json
+config.*.json
 *.log

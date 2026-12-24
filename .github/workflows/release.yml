@@ -47,7 +47,7 @@ jobs:
           Set-Content notes.md $body -Encoding utf8NoBOM
 
           New-Item -ItemType Directory stage/PulseBar | Out-Null
-          Copy-Item dist/PulseBar.exe, resources/README-CAI-DAT.txt, THIRD-PARTY.md stage/PulseBar/
+          Copy-Item dist/PulseBar.exe, resources/README-CAI-DAT.txt, LICENSE, THIRD-PARTY.md stage/PulseBar/
           Compress-Archive stage/PulseBar PulseBar-portable.zip
 
           # Version 1.2.5 reads these exact names and fields, so keep them.
