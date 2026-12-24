@@ -1,7 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { thermalColor, ramColor, systemHealthLabel } from "../src/thermal-color.ts";
-import { SmoothValue } from "../src/animator.ts";
+import { thermalColor, ramColor } from "../src/thermal-color.ts";
+import {
+  daysOfMonth,
+  heatLevel,
+  kwh,
+  num,
+  powerShares,
+  sparkPoints,
+  summary,
+  vnd,
+} from "../src/format.ts";
+import { DEFAULT_CONFIG } from "../src/types.ts";
+import type { TelemetrySnapshot } from "../src/types.ts";
 import { stepFlake, SnowEngine } from "../src/snow.ts";
 
 test("test_thermal_color_clamps_and_handles_nan", () => {
@@ -17,12 +28,7 @@ test("test_thermal_color_clamps_and_handles_nan", () => {
   assert.equal(ramColor(95), "#f43f5e");
 });
 
-test("test_animator_and_snow_clamp_large_dt", () => {
-  const sv = new SmoothValue(0, 10);
-  sv.setTarget(100);
-  const afterHugeGap = sv.step(10.0);
-  assert.ok(afterHugeGap > 0 && afterHugeGap < 60, `unexpected jump: ${afterHugeGap}`);
-
+test("test_snow_clamps_large_dt", () => {
   const flake = {
     x: 50,
     y: 10,
@@ -37,11 +43,52 @@ test("test_animator_and_snow_clamp_large_dt", () => {
   assert.ok(flake.y >= 10 && flake.y < 16, `flake teleported: ${flake.y}`);
 });
 
-test("test_vietnamese_health_labels", () => {
-  assert.equal(systemHealthLabel(45, 39, 70, 85).text, "Hệ thống mát mẻ");
-  assert.equal(systemHealthLabel(62, 55, 70, 85).text, "Nhiệt độ ổn định");
-  assert.equal(systemHealthLabel(75, 68, 70, 85).text, "Đang tải cao");
-  assert.equal(systemHealthLabel(88, 72, 70, 85).text, "Cảnh báo nhiệt cao");
+function snapshot(cpu: number | null, gpu: number | null, ram = 50): TelemetrySnapshot {
+  return { cpu: { temp_c: cpu }, gpu: { temp_c: gpu }, ram: { usage_pct: ram } } as TelemetrySnapshot;
+}
+
+test("summary names the part that needs attention", () => {
+  const text = (...a: Parameters<typeof snapshot>) => summary(snapshot(...a), DEFAULT_CONFIG).text;
+  assert.equal(text(45, 39), "Máy đang mát");
+  assert.equal(text(75, 60), "CPU đang nóng lên");
+  assert.equal(text(75, 88), "GPU đang quá nóng");
+  assert.equal(text(90, 88), "CPU và GPU đang quá nóng");
+  assert.equal(text(45, 39, 95), "RAM sắp đầy");
+  assert.equal(text(null, null), "Đang theo dõi");
+});
+
+test("heat levels start exactly at the thresholds", () => {
+  assert.equal(heatLevel(69.9, 70, 85), "normal");
+  assert.equal(heatLevel(70, 70, 85), "warm");
+  assert.equal(heatLevel(85, 70, 85), "hot");
+  assert.equal(heatLevel(null, 70, 85), "normal");
+});
+
+test("numbers use Vietnamese separators", () => {
+  assert.equal(num(1234.5, 1), "1.234,5");
+  assert.equal(vnd(31255.4), "31.255 đ");
+  assert.equal(kwh(0.456), "0,46 kWh");
+});
+
+test("sparkline ends at the right edge and stays inside", () => {
+  const pts = sparkPoints([0, 100, 250, Number.NaN], 60, 92, 40).split(" ").map((p) => p.split(",").map(Number));
+  assert.equal(pts.at(-1)![0], 92);
+  assert.ok(pts.every(([x, y]) => x >= 0 && x <= 92 && y >= 0 && y <= 40));
+  assert.equal(sparkPoints([], 60, 92, 40), "");
+});
+
+test("power shares add up to the wall power", () => {
+  const p = { cpu_w: 40, gpu_w: 60, base_w: 28, dram_w: 4, dc_total_w: 132, wall_w: 150 };
+  const shares = powerShares(p as TelemetrySnapshot["power"]);
+  assert.equal(shares.reduce((a, s) => a + s.watts, 0), 150);
+  assert.ok(Math.abs(shares.reduce((a, s) => a + s.pct, 0) - 100) < 1e-9);
+});
+
+test("history can be limited to one month", () => {
+  const day = (key: string) => ({ key, label: key, kwh: 1, vnd: 1 });
+  const days = [day("2026-12-24"), day("2026-11-30")];
+  assert.equal(daysOfMonth(days, "2026-12").length, 1);
+  assert.equal(daysOfMonth(days, "all").length, 2);
 });
 
 test("test_thermal_color_low_warn_temp_stays_monotonic", () => {

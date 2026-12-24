@@ -1,68 +1,57 @@
 @font-face {
   font-family: "JetBrains Mono";
-  src: url("../assets/fonts/JetBrainsMono-Regular.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "JetBrains Mono";
   src: url("../assets/fonts/JetBrainsMono-Medium.woff2") format("woff2");
   font-weight: 500;
-  font-style: normal;
-  font-display: swap;
+  font-display: block;
 }
 
 @font-face {
   font-family: "JetBrains Mono";
   src: url("../assets/fonts/JetBrainsMono-SemiBold.woff2") format("woff2");
   font-weight: 600;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "JetBrains Mono";
-  src: url("../assets/fonts/JetBrainsMono-Bold.woff2") format("woff2");
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
+  font-display: block;
 }
 
 :root {
-  --font-sans: "JetBrains Mono", "Segoe UI", system-ui, monospace;
-  --text-primary: #f4f7fb;
-  --text-secondary: #a1acbe;
-  --text-muted: #7c879b;
-  --ring-track: rgba(255, 255, 255, 0.13);
-  --bar-hover-bg: rgba(255, 255, 255, 0.085);
-  --bar-hover-border: rgba(255, 255, 255, 0.11);
-  --bar-active-bg: rgba(255, 255, 255, 0.12);
-  --flyout-bg: rgba(16, 20, 30, 0.84);
-  --flyout-border: rgba(255, 255, 255, 0.11);
-  --card-bg: rgba(255, 255, 255, 0.048);
-  --card-border: rgba(255, 255, 255, 0.08);
-  --control-bg: rgba(255, 255, 255, 0.06);
-  --control-active: rgba(56, 189, 248, 0.22);
-  --control-active-text: #e0f2fe;
+  /* Windows' own font for words, JetBrains Mono only for numbers. */
+  --font-text: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-num: "JetBrains Mono", Consolas, monospace;
+
+  --text: #f3f3f1;
+  --text-2: #b9b9b4;
+  --surface: rgba(30, 30, 31, 0.95);
+  --line: rgba(255, 255, 255, 0.09);
+  --control: rgba(255, 255, 255, 0.075);
+  --control-hover: rgba(255, 255, 255, 0.125);
+  --control-on: rgba(255, 255, 255, 0.2);
+  --track: rgba(255, 255, 255, 0.14);
+  --accent: #8ab9e6;
+  --on-accent: #10202f;
+  --warm: #f0b34a;
+  --hot: #ff7d70;
+  --part-cpu: #8ab9e6;
+  --part-gpu: #c3a6e0;
+  --part-base: #8d8d88;
+  --part-loss: #565653;
 }
 
 html[data-theme="light"] {
-  --text-primary: #141923;
-  --text-secondary: #4a5568;
-  --text-muted: #64748b;
-  --ring-track: rgba(15, 23, 42, 0.12);
-  --bar-hover-bg: rgba(15, 23, 42, 0.07);
-  --bar-hover-border: rgba(15, 23, 42, 0.11);
-  --bar-active-bg: rgba(15, 23, 42, 0.11);
-  --flyout-bg: rgba(244, 247, 252, 0.86);
-  --flyout-border: rgba(15, 23, 42, 0.12);
-  --card-bg: rgba(255, 255, 255, 0.65);
-  --card-border: rgba(15, 23, 42, 0.08);
-  --control-bg: rgba(15, 23, 42, 0.06);
-  --control-active: rgba(14, 165, 233, 0.18);
-  --control-active-text: #0369a1;
+  --text: #1c1c1a;
+  --text-2: #595954;
+  --surface: rgba(249, 249, 247, 0.96);
+  --line: rgba(0, 0, 0, 0.1);
+  --control: rgba(0, 0, 0, 0.055);
+  --control-hover: rgba(0, 0, 0, 0.095);
+  --control-on: #ffffff;
+  --track: rgba(0, 0, 0, 0.13);
+  --accent: #1f64a5;
+  --on-accent: #ffffff;
+  --warm: #925400;
+  --hot: #b9271b;
+  --part-cpu: #2f77ba;
+  --part-gpu: #8659b0;
+  --part-base: #85857f;
+  --part-loss: #bcbcb6;
 }
 
 * {
@@ -79,27 +68,41 @@ body {
   height: 100%;
   overflow: hidden;
   background: transparent;
-  font-family: var(--font-sans);
-  letter-spacing: -0.02em;
-  font-feature-settings: "liga" 0, "calt" 0;
-  color: var(--text-primary);
-  -webkit-font-smoothing: antialiased;
+  color: var(--text);
+  font-family: var(--font-text);
+  font-size: 13px;
+  line-height: 1.4;
 }
 
-.tnum {
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+.num {
+  font-family: var(--font-num);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
+  font-feature-settings: "liga" 0, "calt" 0;
+  letter-spacing: -0.02em;
 }
 
-.hidden {
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+[hidden] {
   display: none !important;
 }
 
-@keyframes pulseSoft {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.55; transform: scale(0.92); }
-}
-
-@keyframes hotBreath {
-  0%, 100% { filter: drop-shadow(0 0 2px currentColor); }
-  50% { filter: drop-shadow(0 0 7px currentColor); }
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
 }

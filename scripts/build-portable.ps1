@@ -44,16 +44,6 @@ $dstExe = Join-Path $stageDir "PulseBar.exe"
 Copy-Item -Force $srcExe $dstExe
 Copy-Item -Force (Join-Path $projectRoot "resources\README-CAI-DAT.txt") (Join-Path $stageDir "README-CAI-DAT.txt")
 
-$srcRes = Join-Path $projectRoot "src-tauri\resources"
-if (Test-Path $srcRes) {
-    $resFiles = Get-ChildItem $srcRes -File
-    if ($resFiles.Count -gt 0) {
-        $dstRes = Join-Path $stageDir "resources"
-        New-Item -ItemType Directory -Force -Path $dstRes | Out-Null
-        Copy-Item -Force (Join-Path $srcRes "*") $dstRes
-    }
-}
-
 Write-Host "[5/5] Verifying embedded UI assets & creating portable ZIP..."
 $bytes = [System.IO.File]::ReadAllBytes($dstExe)
 $text = [System.Text.Encoding]::ASCII.GetString($bytes)
@@ -69,9 +59,6 @@ $zipInner = Join-Path $zipStage "PulseBar"
 New-Item -ItemType Directory -Force -Path $zipInner | Out-Null
 Copy-Item -Force $dstExe (Join-Path $zipInner "PulseBar.exe")
 Copy-Item -Force (Join-Path $stageDir "README-CAI-DAT.txt") (Join-Path $zipInner "README-CAI-DAT.txt")
-if (Test-Path (Join-Path $stageDir "resources")) {
-    Copy-Item -Recurse -Force (Join-Path $stageDir "resources") (Join-Path $zipInner "resources")
-}
 
 $zipPath = Join-Path $distRoot "PulseBar-portable.zip"
 if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
@@ -82,5 +69,5 @@ Remove-Item -Recurse -Force $zipStage
 $exeMb = [Math]::Round((Get-Item $dstExe).Length / 1MB, 2)
 $zipMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
 Write-Host "Portable build ready:"
-Write-Host "  Folder: $stageDir (PulseBar.exe = $exeMb MB, embedded UI verified, 100% offline)"
+Write-Host "  Folder: $stageDir (PulseBar.exe = $exeMb MB, embedded UI verified)"
 Write-Host "  ZIP:    $zipPath ($zipMb MB)"

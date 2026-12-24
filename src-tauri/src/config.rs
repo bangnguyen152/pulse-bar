@@ -1,4 +1,5 @@
 use crate::sensors::power::{EvnTariffMode, PsuRating};
+use crate::storage::{quarantine, read_patiently, write_atomic, ReadOutcome};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -42,7 +43,8 @@ pub struct AppConfig {
     pub base_system_w: u16,
     pub evn_tariff: EvnTariffMode,
     pub custom_vnd_per_kwh: u32,
-    pub update_dir: String,
+    /// Look for a new version now and then (a request to github.com).
+    pub check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -61,7 +63,7 @@ impl Default for AppConfig {
             base_system_w: 28,
             evn_tariff: EvnTariffMode::Tier3,
             custom_vnd_per_kwh: 3126,
-            update_dir: crate::updater::default_update_dir(),
+            check_updates: true,
         }
     }
 }
@@ -91,7 +93,24 @@ pub fn default_config_path() -> PathBuf {
     let appdata = directories::BaseDirs::new()
         .map(|d| d.config_dir().to_path_buf())
         .unwrap_or_else(|| exe_dir.clone());
-    resolve_config_path(&exe_dir, &appdata)
+    let path = resolve_config_path(&exe_dir, &appdata);
+    if path.parent() != Some(exe_dir.as_path()) {
+        adopt_data_from(&exe_dir, &path);
+    }
+    path
+}
+
+/// Older versions ran elevated and could write next to the program even in protected folders.
+/// Take that data along when the normal rights of this version put it in %AppData% instead.
+fn adopt_data_from(exe_dir: &Path, config_path: &Path) {
+    let Some(target_dir) = config_path.parent() else { return };
+    for name in ["config.json", "energy.json"] {
+        let (from, to) = (exe_dir.join(name), target_dir.join(name));
+        if from.is_file() && !to.exists() {
+            let _ = std::fs::create_dir_all(target_dir);
+            let _ = std::fs::copy(from, to);
+        }
+    }
 }
 
 pub fn sanitize(mut cfg: AppConfig) -> AppConfig {
@@ -110,35 +129,43 @@ pub fn sanitize(mut cfg: AppConfig) -> AppConfig {
     cfg.psu_watts = cfg.psu_watts.clamp(300, 2000);
     cfg.base_system_w = cfg.base_system_w.clamp(10, 120);
     cfg.custom_vnd_per_kwh = cfg.custom_vnd_per_kwh.clamp(500, 20_000);
-    if cfg.update_dir.trim().is_empty() {
-        cfg.update_dir = crate::updater::default_update_dir();
-    }
     cfg
 }
 
-pub fn load_config(path: &Path) -> AppConfig {
-    match std::fs::read_to_string(path) {
-        Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
-            Ok(cfg) => sanitize(cfg),
-            Err(_) => AppConfig::default(),
-        },
-        Err(_) => AppConfig::default(),
+/// Keeps every setting that is still readable and falls back to the default for the others.
+fn salvage(bytes: &[u8]) -> Option<AppConfig> {
+    let found = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let mut merged = serde_json::to_value(AppConfig::default()).ok()?;
+    let keys: Vec<String> = merged.as_object()?.keys().cloned().collect();
+    for key in keys {
+        let Some(value) = found.get(&key) else { continue };
+        let mut attempt = merged.clone();
+        attempt[&key] = value.clone();
+        if serde_json::from_value::<AppConfig>(attempt.clone()).is_ok() {
+            merged = attempt;
+        }
     }
+    serde_json::from_value(merged).ok()
+}
+
+/// The flag is true when the file was damaged. The original is then kept as `config.hong-*.json`.
+pub fn load_config(path: &Path) -> (AppConfig, bool) {
+    let bytes = match read_patiently(path) {
+        ReadOutcome::Bytes(b) => b,
+        _ => return (AppConfig::default(), false),
+    };
+    if let Ok(cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
+        return (sanitize(cfg), false);
+    }
+    let cfg = salvage(&bytes).map(sanitize).unwrap_or_default();
+    quarantine(path);
+    (cfg, true)
 }
 
 pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), String> {
-    let clean = sanitize(cfg.clone());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Không tạo được thư mục cấu hình: {e}"))?;
-    }
-    let json = serde_json::to_string_pretty(&clean)
-        .map_err(|e| format!("Không tuần tự hóa được cấu hình: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("Không ghi được file tạm: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Không lưu được cấu hình: {e}")
-    })
+    let json = serde_json::to_string_pretty(&sanitize(cfg.clone()))
+        .map_err(|e| format!("Không lưu được cài đặt: {e}"))?;
+    write_atomic(path, json.as_bytes())
 }
 
 #[cfg(test)]
@@ -183,12 +210,52 @@ mod tests {
     }
 
     #[test]
-    fn test_load_corrupt_json_returns_defaults() {
-        let path = std::env::temp_dir().join("pulsebar_corrupt.json");
+    fn test_load_corrupt_json_returns_defaults_and_keeps_the_file() {
+        let dir = crate::storage::test_dir("cfg_corrupt");
+        let path = dir.join("config.json");
         fs::write(&path, "{broken json").unwrap();
-        let cfg = load_config(&path);
-        assert_eq!(cfg, AppConfig::default());
-        let _ = fs::remove_file(&path);
+        assert_eq!(load_config(&path), (AppConfig::default(), true));
+        let kept = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read_to_string(kept).unwrap(), "{broken json");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_one_bad_setting_does_not_reset_the_others() {
+        let dir = crate::storage::test_dir("cfg_salvage");
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"theme":"purple","nudge_px":-7,"snow_density":"heavy"}"#).unwrap();
+        let (cfg, damaged) = load_config(&path);
+        assert!(damaged);
+        assert_eq!((cfg.theme, cfg.nudge_px), (ThemeMode::Auto, -7));
+        assert_eq!(cfg.snow_density, SnowDensity::Heavy);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_settings_of_version_1_2_5_are_accepted() {
+        let dir = crate::storage::test_dir("cfg_old");
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"snow_density":"heavy","evn_tariff":"tier2","update_dir":"C:\\x"}"#).unwrap();
+        let (cfg, damaged) = load_config(&path);
+        assert!(!damaged && cfg.check_updates);
+        assert_eq!(cfg.evn_tariff, EvnTariffMode::Tier2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_data_next_to_a_protected_exe_is_taken_along_once() {
+        let dir = crate::storage::test_dir("cfg_adopt");
+        let (exe, target) = (dir.join("exe"), dir.join("data").join("config.json"));
+        fs::create_dir_all(&exe).unwrap();
+        fs::write(exe.join("energy.json"), "old").unwrap();
+        adopt_data_from(&exe, &target);
+        let copy = target.with_file_name("energy.json");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "old");
+        fs::write(&copy, "new").unwrap();
+        adopt_data_from(&exe, &target);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "new");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -205,7 +272,7 @@ mod tests {
             ..AppConfig::default()
         };
         save_config(&path, &cfg).unwrap();
-        let reloaded = load_config(&path);
+        let (reloaded, _) = load_config(&path);
         assert_eq!(reloaded, cfg);
         let _ = fs::remove_dir_all(&base);
     }

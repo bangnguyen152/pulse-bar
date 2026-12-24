@@ -1,6 +1,7 @@
+use crate::storage::{keep_copy, quarantine, read_patiently, write_atomic, ReadOutcome};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 const EVN_VAT_MULT: f64 = 1.08; // 8% VAT
@@ -79,9 +80,14 @@ pub struct PowerMetrics {
     pub year_vnd: u64,
     pub effective_vnd_per_kwh: u32,
     pub tariff_label: String,
-    pub daily_history: Vec<PeriodEnergyItem>,
-    pub monthly_history: Vec<PeriodEnergyItem>,
-    pub yearly_history: Vec<PeriodEnergyItem>,
+}
+
+/// Fetched when the history page opens, not sent along with every reading.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EnergyHistory {
+    pub daily: Vec<PeriodEnergyItem>,
+    pub monthly: Vec<PeriodEnergyItem>,
+    pub yearly: Vec<PeriodEnergyItem>,
 }
 
 pub fn local_date_keys() -> (String, String, String) {
@@ -301,6 +307,29 @@ pub fn roll_energy_store(
         .insert(store.year_key.clone(), store.year_wh);
 }
 
+/// Tiers restart every month, so a progressive year is the sum of its months.
+pub fn calc_year_vnd(
+    store: &EnergyStore,
+    year: &str,
+    kwh: f64,
+    mode: EvnTariffMode,
+    custom_vnd_per_kwh: u32,
+) -> u64 {
+    if mode == EvnTariffMode::Progressive5Tier {
+        let prefix = format!("{year}-");
+        let monthly_sum: u64 = store
+            .monthly_wh
+            .iter()
+            .filter(|(mk, _)| mk.starts_with(&prefix))
+            .map(|(_, &mwh)| calc_evn_vnd(mwh / 1000.0, mode, custom_vnd_per_kwh).0)
+            .sum();
+        if monthly_sum > 0 {
+            return monthly_sum;
+        }
+    }
+    calc_evn_vnd(kwh, mode, custom_vnd_per_kwh).0
+}
+
 pub fn build_history_lists(
     store: &EnergyStore,
     mode: EvnTariffMode,
@@ -351,22 +380,7 @@ pub fn build_history_lists(
         .take(10)
         .map(|(k, &wh)| {
             let kwh = wh / 1000.0;
-            let vnd = if mode == EvnTariffMode::Progressive5Tier {
-                let prefix = format!("{k}-");
-                let monthly_sum: u64 = store
-                    .monthly_wh
-                    .iter()
-                    .filter(|(mk, _)| mk.starts_with(&prefix))
-                    .map(|(_, &mwh)| calc_evn_vnd(mwh / 1000.0, mode, custom_vnd_per_kwh).0)
-                    .sum();
-                if monthly_sum > 0 {
-                    monthly_sum
-                } else {
-                    calc_evn_vnd(kwh, mode, custom_vnd_per_kwh).0
-                }
-            } else {
-                calc_evn_vnd(kwh, mode, custom_vnd_per_kwh).0
-            };
+            let vnd = calc_year_vnd(store, k, kwh, mode, custom_vnd_per_kwh);
             PeriodEnergyItem {
                 key: k.clone(),
                 label: format!("Năm {k}"),
@@ -379,11 +393,9 @@ pub fn build_history_lists(
     (daily, monthly, yearly)
 }
 
-pub fn load_energy_store(path: &Path, day_key: &str, month_key: &str, year_key: &str) -> EnergyStore {
-    let mut store = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<EnergyStore>(&s).ok())
-        .unwrap_or_else(|| EnergyStore {
+impl EnergyStore {
+    pub fn empty(day_key: &str, month_key: &str, year_key: &str) -> Self {
+        Self {
             day_key: day_key.to_string(),
             month_key: month_key.to_string(),
             year_key: year_key.to_string(),
@@ -393,22 +405,90 @@ pub fn load_energy_store(path: &Path, day_key: &str, month_key: &str, year_key: 
             daily_wh: BTreeMap::new(),
             monthly_wh: BTreeMap::new(),
             yearly_wh: BTreeMap::new(),
-        });
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let store: Self = serde_json::from_slice(bytes).ok()?;
+        let sane = |v: f64| v.is_finite() && v >= 0.0;
+        let maps = [&store.daily_wh, &store.monthly_wh, &store.yearly_wh];
+        (sane(store.today_wh)
+            && sane(store.month_wh)
+            && sane(store.year_wh)
+            && maps.iter().all(|m| m.values().all(|&v| sane(v))))
+        .then_some(store)
+    }
+}
+
+/// What happened while loading, so the user can be told when it matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadHealth {
+    Fine,
+    /// The file was damaged and the backup took over.
+    Restored,
+    /// Both were damaged. They are kept on disk next to the new file.
+    Lost,
+    /// Windows would not let us read the file. Saving stays off so it cannot be overwritten.
+    Locked,
+}
+
+pub fn energy_backup_path(path: &Path) -> PathBuf {
+    path.with_file_name("energy.backup.json")
+}
+
+pub fn load_energy_store(
+    path: &Path,
+    day_key: &str,
+    month_key: &str,
+    year_key: &str,
+) -> (EnergyStore, LoadHealth) {
+    let backup = energy_backup_path(path);
+    let from_backup = || match read_patiently(&backup) {
+        ReadOutcome::Bytes(b) => EnergyStore::parse(&b),
+        _ => None,
+    };
+    let (found, health) = match read_patiently(path) {
+        ReadOutcome::Bytes(bytes) => match EnergyStore::parse(&bytes) {
+            Some(store) => (Some(store), LoadHealth::Fine),
+            None => {
+                let restored = from_backup();
+                if !quarantine(path) {
+                    (restored, LoadHealth::Locked)
+                } else if restored.is_some() {
+                    (restored, LoadHealth::Restored)
+                } else {
+                    if backup.exists() {
+                        quarantine(&backup);
+                    }
+                    (None, LoadHealth::Lost)
+                }
+            }
+        },
+        ReadOutcome::Missing => match from_backup() {
+            Some(store) => (Some(store), LoadHealth::Restored),
+            None => (None, LoadHealth::Fine),
+        },
+        ReadOutcome::Unreadable => (from_backup(), LoadHealth::Locked),
+    };
+    let mut store = found.unwrap_or_else(|| EnergyStore::empty(day_key, month_key, year_key));
     roll_energy_store(&mut store, day_key, month_key, year_key, 0.0);
-    store
+    (store, health)
 }
 
 pub fn save_energy_store(path: &Path, store: &EnergyStore) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // The previous good version becomes the backup. A damaged one never does.
+    if let Ok(old) = std::fs::read(path) {
+        if EnergyStore::parse(&old).is_some() {
+            let _ = write_atomic(&energy_backup_path(path), &old);
+        }
     }
     let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    write_atomic(path, json.as_bytes())
+}
+
+/// Copies the history aside before the user clears it.
+pub fn keep_energy_before_reset(path: &Path) -> Result<(), String> {
+    keep_copy(path, "truoc-khi-xoa")
 }
 
 #[cfg(test)]
@@ -482,5 +562,70 @@ mod tests {
         assert_eq!(yearly[0].label, "Năm 2027");
         assert_eq!(yearly[1].label, "Năm 2026");
         assert!((yearly[1].kwh - 100.01).abs() < 0.01);
+    }
+
+    const KEYS: (&str, &str, &str) = ("2026-12-24", "2026-12", "2026");
+
+    fn store_with(wh: f64) -> EnergyStore {
+        let mut st = EnergyStore::empty(KEYS.0, KEYS.1, KEYS.2);
+        roll_energy_store(&mut st, KEYS.0, KEYS.1, KEYS.2, wh);
+        st
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn damaged_history_is_restored_from_the_backup_and_kept_aside() {
+        for damage in [&b""[..], b"{broken", &[0u8; 200], br#"{"day_key":"x","month_key":"x","today_wh":-5,"month_wh":0}"#] {
+            let dir = crate::storage::test_dir("energy_restore");
+            let path = dir.join("energy.json");
+            save_energy_store(&path, &store_with(40.0)).unwrap();
+            save_energy_store(&path, &store_with(41.0)).unwrap();
+            std::fs::write(&path, damage).unwrap();
+
+            let (st, health) = load_energy_store(&path, KEYS.0, KEYS.1, KEYS.2);
+            assert_eq!(health, LoadHealth::Restored);
+            assert_eq!(st.month_wh, 40.0);
+            assert!(files(&dir).iter().any(|f| f.starts_with("energy.hong-")));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn when_backup_is_damaged_too_nothing_is_deleted() {
+        let dir = crate::storage::test_dir("energy_lost");
+        let path = dir.join("energy.json");
+        std::fs::write(&path, "bad").unwrap();
+        std::fs::write(energy_backup_path(&path), "bad too").unwrap();
+        let (st, health) = load_energy_store(&path, KEYS.0, KEYS.1, KEYS.2);
+        assert_eq!((st.month_wh, health), (0.0, LoadHealth::Lost));
+        save_energy_store(&path, &st).unwrap();
+        assert_eq!(files(&dir).iter().filter(|f| f.contains("hong-")).count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_from_version_1_2_5_loads_unchanged() {
+        let dir = crate::storage::test_dir("energy_old");
+        let path = dir.join("energy.json");
+        std::fs::write(&path, r#"{"day_key":"2026-12-24","month_key":"2026-12","year_key":"2026","today_wh":120.5,"month_wh":4000.0,"year_wh":4000.0,"daily_wh":{"2026-12-24":120.5},"monthly_wh":{"2026-12":4000.0},"yearly_wh":{"2026":4000.0}}"#).unwrap();
+        let (st, health) = load_energy_store(&path, KEYS.0, KEYS.1, KEYS.2);
+        assert_eq!((st.today_wh, st.month_wh, health), (120.5, 4000.0, LoadHealth::Fine));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn first_start_is_not_reported_as_a_problem() {
+        let dir = crate::storage::test_dir("energy_first");
+        let (st, health) = load_energy_store(&dir.join("energy.json"), KEYS.0, KEYS.1, KEYS.2);
+        assert_eq!((st.month_wh, health), (0.0, LoadHealth::Fine));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

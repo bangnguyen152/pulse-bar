@@ -1,4 +1,5 @@
 use crate::sensors::{GpuMetrics, GpuStatus};
+use crate::winutil::system_dir;
 use libloading::Library;
 use std::ffi::{c_char, c_void, CStr};
 
@@ -52,11 +53,8 @@ unsafe impl Send for NvmlGpuProvider {}
 
 impl NvmlGpuProvider {
     pub fn try_new() -> Option<Self> {
-        let lib = unsafe {
-            Library::new("C:\\Windows\\System32\\nvml.dll")
-                .or_else(|_| Library::new("nvml.dll"))
-                .ok()?
-        };
+        // Absolute system path only, see cpu_temp_pawnio.rs.
+        let lib = unsafe { Library::new(system_dir().join("nvml.dll")).ok()? };
 
         unsafe {
             let init: libloading::Symbol<unsafe extern "C" fn() -> NvmlReturn> =

@@ -1,3 +1,4 @@
+pub mod cpu_temp;
 pub mod cpu_temp_pawnio;
 pub mod cpu_usage;
 pub mod gpu_amd;
@@ -12,7 +13,10 @@ use serde::Serialize;
 pub enum TempStatus {
     Ok,
     MissingPawnio,
-    NotElevated,
+    /// The elevated reader is not installed, so there is no temperature yet.
+    SensorOff,
+    /// The reader is installed but has not answered (yet).
+    Waiting,
     Unsupported,
 }
 

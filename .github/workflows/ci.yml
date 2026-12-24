@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Known vulnerabilities in dependencies
+        shell: bash
+        working-directory: src-tauri
+        run: |
+          cargo install cargo-audit --locked --quiet
+          cargo audit
+
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Frontend
+        shell: bash
+        run: |
+          npm ci --ignore-scripts
+          npm audit --audit-level=high
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Rust tests and lints
+        shell: bash
+        working-directory: src-tauri
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          cargo test --lib --locked
+          cargo clippy --all-targets --locked -- -D warnings
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+          cp src-tauri/target/release/pulse-bar.exe PulseBar.exe
+      - name: Parts that need administrator rights
+        shell: pwsh
+        run: ./scripts/test-elevated.ps1 -Exe (Resolve-Path PulseBar.exe).Path
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PulseBar
+          path: PulseBar.exe
+          if-no-files-found: error
+          retention-days: 7

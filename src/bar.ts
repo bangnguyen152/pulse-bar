@@ -1,183 +1,118 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { SmoothValue } from "./animator.ts";
+import { degrees, heatLevel, num, percent } from "./format.ts";
 import { ramColor, thermalColor } from "./thermal-color.ts";
+import { DEFAULT_CONFIG } from "./types.ts";
 import type { AppConfig, TelemetrySnapshot, VisibilityPayload } from "./types.ts";
 
-const RING_CIRC = 2 * Math.PI * 11;
+const RING = 2 * Math.PI * 11;
+const root = document.getElementById("bar-root") as HTMLButtonElement;
 
-const barRoot = document.getElementById("bar-root") as HTMLButtonElement;
-const mCpu = document.getElementById("m-cpu") as HTMLDivElement;
-const mGpu = document.getElementById("m-gpu") as HTMLDivElement;
-const arcCpu = document.getElementById("arc-cpu") as unknown as SVGCircleElement;
-const arcRam = document.getElementById("arc-ram") as unknown as SVGCircleElement;
-const arcGpu = document.getElementById("arc-gpu") as unknown as SVGCircleElement;
-const valCpuTemp = document.getElementById("val-cpu-temp") as HTMLDivElement;
-const valCpuUse = document.getElementById("val-cpu-use") as HTMLDivElement;
-const valRamUse = document.getElementById("val-ram-use") as HTMLDivElement;
-const valRamGb = document.getElementById("val-ram-gb") as HTMLDivElement;
-const valGpuTemp = document.getElementById("val-gpu-temp") as HTMLDivElement;
-const valGpuUse = document.getElementById("val-gpu-use") as HTMLDivElement;
+/**
+ * One ring with its two lines of text. It only touches the page when something visible changes:
+ * the bar is on screen all day, so every avoided repaint counts.
+ */
+class Metric {
+  private readonly item: HTMLElement;
+  private readonly arc: SVGCircleElement;
+  private readonly top: HTMLElement;
+  private readonly sub: HTMLElement;
+  private last = "";
 
-for (const arc of [arcCpu, arcRam, arcGpu]) {
-  arc.style.strokeDasharray = RING_CIRC.toFixed(2);
-  arc.style.strokeDashoffset = RING_CIRC.toFixed(2);
+  constructor(id: string) {
+    this.item = document.getElementById(id)!;
+    this.arc = this.item.querySelector<SVGCircleElement>(".ring-arc")!;
+    this.top = this.item.querySelector<HTMLElement>(".metric-top")!;
+    this.sub = this.item.querySelector<HTMLElement>(".metric-sub")!;
+    this.arc.style.strokeDasharray = RING.toFixed(2);
+    this.arc.style.strokeDashoffset = RING.toFixed(2);
+  }
+
+  set(pct: number | null, color: string, top: string, sub: string, heat: string): void {
+    // Steps of 2 % are the smallest change one can see on a ring this size.
+    const filled = Math.round(Math.max(0, Math.min(100, pct ?? 0)) / 2) * 2;
+    const key = [filled, color, top, sub, heat].join("|");
+    if (key === this.last) return;
+    this.last = key;
+    this.arc.style.strokeDashoffset = (RING * (1 - filled / 100)).toFixed(2);
+    this.arc.style.stroke = color;
+    this.top.textContent = top;
+    this.sub.textContent = sub;
+    this.item.dataset.heat = heat;
+  }
 }
 
-const animCpuU = new SmoothValue(0, 9);
-const animRamU = new SmoothValue(0, 9);
-const animGpuU = new SmoothValue(0, 9);
+const cpu = new Metric("m-cpu");
+const ram = new Metric("m-ram");
+const gpu = new Metric("m-gpu");
 
-let config: AppConfig = {
-  snow_density: "normal",
-  motion_mode: "monitor_fps",
-  nudge_px: 0,
-  refresh_ms: 1000,
-  warn_temp_c: 70,
-  hot_temp_c: 85,
-  theme: "auto",
-  autostart: false,
-  psu_watts: 750,
-  psu_rating: "bronze230v",
-  base_system_w: 28,
-  evn_tariff: "tier3",
-  custom_vnd_per_kwh: 3126,
-  update_dir: "",
-};
-
+let config: AppConfig = DEFAULT_CONFIG;
 let latest: TelemetrySnapshot | null = null;
-let barVisible = true;
-let rafId: number | null = null;
-let lastTs = 0;
 
 function applyTheme(isDark: boolean): void {
   document.documentElement.dataset.theme = isDark ? "dark" : "light";
 }
 
-function setRing(el: SVGCircleElement, pct: number, color: string): void {
-  const clamped = Math.max(0, Math.min(100, pct));
-  const offset = RING_CIRC - (clamped / 100) * RING_CIRC;
-  el.style.strokeDashoffset = offset.toFixed(2);
-  el.style.stroke = color;
-  el.style.color = color;
+function applyConfig(cfg: AppConfig): void {
+  config = cfg;
+  document.documentElement.dataset.motion = cfg.motion_mode === "eco" ? "off" : "on";
+  render();
 }
 
-function renderStaticText(): void {
+function render(): void {
   if (!latest) return;
-  const { cpu, ram, gpu } = latest;
-  const cpuCol = thermalColor(cpu.temp_c, config.warn_temp_c, config.hot_temp_c);
-  const ramCol = ramColor(ram.usage_pct);
-  const gpuCol = thermalColor(gpu.temp_c, config.warn_temp_c, config.hot_temp_c);
-
-  valCpuTemp.textContent = cpu.temp_c !== null ? `${Math.round(cpu.temp_c)}°` : "—°";
-  valCpuTemp.style.color = cpuCol;
-  valCpuUse.textContent = `${Math.round(cpu.usage_pct)}%`;
-  mCpu.classList.toggle("hot", cpu.temp_c !== null && cpu.temp_c >= config.hot_temp_c);
-
-  valRamUse.textContent = `${Math.round(ram.usage_pct)}%`;
-  valRamUse.style.color = ramCol;
-  valRamGb.textContent = `${ram.used_gb.toFixed(1)}G`;
-
-  valGpuTemp.textContent = gpu.temp_c !== null ? `${Math.round(gpu.temp_c)}°` : "—°";
-  valGpuTemp.style.color = gpuCol;
-  valGpuUse.textContent = gpu.usage_pct !== null ? `${Math.round(gpu.usage_pct)}%` : "—";
-  mGpu.classList.toggle("hot", gpu.temp_c !== null && gpu.temp_c >= config.hot_temp_c);
+  const { warn_temp_c: warn, hot_temp_c: hot } = config;
+  const s = latest;
+  cpu.set(
+    s.cpu.usage_pct,
+    thermalColor(s.cpu.temp_c, warn, hot),
+    // Without a temperature the load is the most useful number, so it moves up.
+    s.cpu.temp_c === null ? percent(s.cpu.usage_pct) : degrees(s.cpu.temp_c),
+    s.cpu.temp_c === null ? "tải" : percent(s.cpu.usage_pct),
+    heatLevel(s.cpu.temp_c, warn, hot)
+  );
+  ram.set(
+    s.ram.usage_pct,
+    ramColor(s.ram.usage_pct),
+    percent(s.ram.usage_pct),
+    `${num(s.ram.used_gb, 1)}G`,
+    s.ram.usage_pct >= 90 ? "hot" : "normal"
+  );
+  gpu.set(
+    s.gpu.usage_pct,
+    thermalColor(s.gpu.temp_c, warn, hot),
+    degrees(s.gpu.temp_c),
+    percent(s.gpu.usage_pct),
+    heatLevel(s.gpu.temp_c, warn, hot)
+  );
+  const label = `CPU ${degrees(s.cpu.temp_c)} ${percent(s.cpu.usage_pct)}, RAM ${percent(s.ram.usage_pct)}, GPU ${degrees(s.gpu.temp_c)} ${percent(s.gpu.usage_pct)}`;
+  if (root.getAttribute("aria-label") !== label) root.setAttribute("aria-label", label);
 }
 
-function renderArcs(): void {
-  if (!latest) return;
-  const cpuCol = thermalColor(latest.cpu.temp_c, config.warn_temp_c, config.hot_temp_c);
-  const ramCol = ramColor(latest.ram.usage_pct);
-  const gpuCol = thermalColor(latest.gpu.temp_c, config.warn_temp_c, config.hot_temp_c);
-
-  setRing(arcCpu, animCpuU.value, cpuCol);
-  setRing(arcRam, animRamU.value, ramCol);
-  setRing(arcGpu, animGpuU.value, gpuCol);
-}
-
-function stopLoop(): void {
-  if (rafId !== null) {
-    cancelAnimationFrame(rafId);
-    rafId = null;
-  }
-}
-
-function ensureLoop(): void {
-  if (!barVisible || rafId !== null) return;
-  if (config.motion_mode === "eco") {
-    animCpuU.snap(latest?.cpu.usage_pct ?? 0);
-    animRamU.snap(latest?.ram.usage_pct ?? 0);
-    animGpuU.snap(latest?.gpu.usage_pct ?? 0);
-    renderArcs();
-    return;
-  }
-
-  lastTs = performance.now();
-  const tick = (ts: number) => {
-    const dt = (ts - lastTs) / 1000;
-    lastTs = ts;
-    animCpuU.step(dt);
-    animRamU.step(dt);
-    animGpuU.step(dt);
-    renderArcs();
-
-    if (!barVisible || (animCpuU.isSettled() && animRamU.isSettled() && animGpuU.isSettled())) {
-      rafId = null;
-      return;
-    }
-    rafId = requestAnimationFrame(tick);
-  };
-  rafId = requestAnimationFrame(tick);
-}
-
-function handleSnapshot(snap: TelemetrySnapshot): void {
-  latest = snap;
-  animCpuU.setTarget(snap.cpu.usage_pct);
-  animRamU.setTarget(snap.ram.usage_pct);
-  animGpuU.setTarget(snap.gpu.usage_pct ?? 0);
-  renderStaticText();
-  ensureLoop();
-}
-
-barRoot.addEventListener("click", () => {
-  void invoke("toggle_flyout");
-});
-
-barRoot.addEventListener("contextmenu", (e) => {
+root.addEventListener("click", () => void invoke("toggle_flyout"));
+root.addEventListener("contextmenu", (e) => {
   e.preventDefault();
   void invoke("show_bar_context_menu");
 });
 
 async function init(): Promise<void> {
+  await listen<TelemetrySnapshot>("telemetry-update", (e) => {
+    latest = e.payload;
+    render();
+  });
+  await listen<AppConfig>("config-updated", (e) => applyConfig(e.payload));
+  await listen<boolean>("theme-changed", (e) => applyTheme(e.payload));
+  await listen<VisibilityPayload>("visibility-changed", (e) => {
+    if (e.payload.window === "flyout") root.classList.toggle("flyout-open", e.payload.visible);
+  });
   const [cfg, dark, snap] = await Promise.all([
     invoke<AppConfig>("get_config"),
     invoke<boolean>("get_theme_is_dark"),
     invoke<TelemetrySnapshot>("get_snapshot"),
   ]);
-  config = cfg;
   applyTheme(dark);
-  animCpuU.snap(snap.cpu.usage_pct);
-  animRamU.snap(snap.ram.usage_pct);
-  animGpuU.snap(snap.gpu.usage_pct ?? 0);
-  handleSnapshot(snap);
-  renderArcs();
-
-  await listen<TelemetrySnapshot>("telemetry-update", (e) => handleSnapshot(e.payload));
-  await listen<AppConfig>("config-updated", (e) => {
-    config = e.payload;
-    renderStaticText();
-    renderArcs();
-  });
-  await listen<boolean>("theme-changed", (e) => applyTheme(e.payload));
-  await listen<VisibilityPayload>("visibility-changed", (e) => {
-    if (e.payload.window === "bar") {
-      barVisible = e.payload.visible;
-      if (!barVisible) stopLoop();
-      else ensureLoop();
-    } else if (e.payload.window === "flyout") {
-      barRoot.classList.toggle("flyout-open", e.payload.visible);
-    }
-  });
+  latest = snap;
+  applyConfig(cfg);
 }
 
 void init();

@@ -1,19 +1,22 @@
 pub mod autostart;
 pub mod config;
+pub mod sensor_host;
 pub mod sensors;
+pub mod storage;
 pub mod taskbar;
 pub mod tray;
 pub mod updater;
+pub mod winutil;
 
 use crate::config::{default_config_path, load_config, sanitize, save_config, AppConfig};
-use crate::sensors::cpu_temp_pawnio::PawnIoCpuTempProvider;
+use crate::sensors::cpu_temp::CpuTempSource;
 use crate::sensors::cpu_usage::{read_cpu_brand_name, CpuUsageProvider};
 use crate::sensors::gpu_amd::AmdAdlGpuProvider;
 use crate::sensors::gpu_nvml::{GpuProvider, NullGpuProvider, NvmlGpuProvider};
 use crate::sensors::power::{
-    build_history_lists, calc_evn_vnd, estimate_cpu_watts_fallback, load_energy_store,
-    local_date_keys, psu_efficiency, roll_energy_store, save_energy_store, EnergyStore,
-    PowerMetrics,
+    build_history_lists, calc_evn_vnd, calc_year_vnd, estimate_cpu_watts_fallback,
+    keep_energy_before_reset, load_energy_store, local_date_keys, psu_efficiency,
+    roll_energy_store, save_energy_store, EnergyHistory, EnergyStore, LoadHealth, PowerMetrics,
 };
 use crate::sensors::ram::read_ram_metrics;
 use crate::sensors::{CpuMetrics, GpuMetrics, GpuStatus, TelemetrySnapshot, TempStatus};
@@ -26,11 +29,12 @@ use crate::taskbar::dock::{
 use crate::taskbar::fullscreen::is_primary_fullscreen;
 use crate::taskbar::theme::resolve_is_dark_theme;
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -47,6 +51,10 @@ impl InstanceGuard {
             }
             Some(Self(Mutex::new(Some(h.0 as isize))))
         }
+    }
+
+    fn is_released(&self) -> bool {
+        self.0.lock().map(|g| g.is_none()).unwrap_or(true)
     }
 
     fn release(&self) {
@@ -68,8 +76,8 @@ impl Drop for InstanceGuard {
 
 pub const BAR_WIDTH_LOGICAL: i32 = 228;
 pub const BAR_HEIGHT_LOGICAL: i32 = 40;
-pub const FLYOUT_WIDTH_LOGICAL: i32 = 382;
-pub const FLYOUT_HEIGHT_LOGICAL: i32 = 532;
+pub const FLYOUT_WIDTH_LOGICAL: i32 = 392;
+pub const FLYOUT_HEIGHT_LOGICAL: i32 = 540;
 
 #[derive(Debug, Clone, Serialize)]
 struct VisibilityPayload {
@@ -80,12 +88,38 @@ struct VisibilityPayload {
 struct SensorEngine {
     cpu_name: String,
     cpu_usage: CpuUsageProvider,
-    cpu_temp: PawnIoCpuTempProvider,
+    cpu_temp: CpuTempSource,
     gpu: Box<dyn GpuProvider>,
     energy_path: PathBuf,
     energy: EnergyStore,
+    /// Off while the history file could not be read, so it cannot be overwritten with less.
+    can_save: bool,
     last_energy_ts: Instant,
     last_energy_save_ts: Instant,
+    recent: RecentLoad,
+}
+
+/// Load of the last readings in percent, oldest first, for the small charts.
+#[derive(Debug, Clone, Default, Serialize)]
+struct RecentLoad {
+    cpu: VecDeque<f32>,
+    ram: VecDeque<f32>,
+    gpu: VecDeque<f32>,
+}
+
+impl RecentLoad {
+    const CAPACITY: usize = 60;
+
+    fn push(&mut self, cpu: f32, ram: f32, gpu: Option<f32>) {
+        for (list, value) in
+            [(&mut self.cpu, cpu), (&mut self.ram, ram), (&mut self.gpu, gpu.unwrap_or(0.0))]
+        {
+            if list.len() == Self::CAPACITY {
+                list.pop_front();
+            }
+            list.push_back((value * 10.0).round() / 10.0);
+        }
+    }
 }
 
 fn create_gpu_provider() -> Box<dyn GpuProvider> {
@@ -99,21 +133,24 @@ fn create_gpu_provider() -> Box<dyn GpuProvider> {
 }
 
 impl SensorEngine {
-    fn new(resource_dirs: Vec<PathBuf>, energy_path: PathBuf) -> Self {
+    fn new(energy_path: PathBuf) -> (Self, LoadHealth) {
         let gpu = create_gpu_provider();
         let (day_key, month_key, year_key) = local_date_keys();
-        let energy = load_energy_store(&energy_path, &day_key, &month_key, &year_key);
+        let (energy, health) = load_energy_store(&energy_path, &day_key, &month_key, &year_key);
         let now = Instant::now();
-        Self {
+        let engine = Self {
             cpu_name: read_cpu_brand_name(),
             cpu_usage: CpuUsageProvider::new(),
-            cpu_temp: PawnIoCpuTempProvider::new(resource_dirs),
+            cpu_temp: CpuTempSource::new(),
             gpu,
             energy_path,
             energy,
+            can_save: health != LoadHealth::Locked,
             last_energy_ts: now,
             last_energy_save_ts: now,
-        }
+            recent: RecentLoad::default(),
+        };
+        (engine, health)
     }
 
     fn sample(&mut self, cfg: &AppConfig) -> TelemetrySnapshot {
@@ -128,6 +165,7 @@ impl SensorEngine {
         };
         let ram = read_ram_metrics();
         let gpu = self.gpu.sample();
+        self.recent.push(cpu_usage, ram.usage_pct, gpu.usage_pct);
 
         let (cpu_w, cpu_measured) = match temp.package_power_w {
             Some(w) => (w, true),
@@ -149,8 +187,7 @@ impl SensorEngine {
         roll_energy_store(&mut self.energy, &day_key, &month_key, &year_key, wh_delta);
 
         if now.duration_since(self.last_energy_save_ts) >= Duration::from_secs(60) {
-            let _ = save_energy_store(&self.energy_path, &self.energy);
-            self.last_energy_save_ts = now;
+            self.flush_energy();
         }
 
         let today_kwh = self.energy.today_wh / 1000.0;
@@ -159,12 +196,13 @@ impl SensorEngine {
         let (today_vnd, eff_rate, tariff_label) =
             calc_evn_vnd(today_kwh, cfg.evn_tariff, cfg.custom_vnd_per_kwh);
         let (month_vnd, _, _) = calc_evn_vnd(month_kwh, cfg.evn_tariff, cfg.custom_vnd_per_kwh);
-        let (daily_history, monthly_history, yearly_history) =
-            build_history_lists(&self.energy, cfg.evn_tariff, cfg.custom_vnd_per_kwh);
-        let year_vnd = yearly_history
-            .first()
-            .map(|y| y.vnd)
-            .unwrap_or_else(|| calc_evn_vnd(year_kwh, cfg.evn_tariff, cfg.custom_vnd_per_kwh).0);
+        let year_vnd = calc_year_vnd(
+            &self.energy,
+            &self.energy.year_key,
+            year_kwh,
+            cfg.evn_tariff,
+            cfg.custom_vnd_per_kwh,
+        );
 
         let power = PowerMetrics {
             cpu_w,
@@ -183,9 +221,6 @@ impl SensorEngine {
             year_vnd,
             effective_vnd_per_kwh: eff_rate,
             tariff_label: tariff_label.to_string(),
-            daily_history,
-            monthly_history,
-            yearly_history,
         };
 
         TelemetrySnapshot {
@@ -198,28 +233,24 @@ impl SensorEngine {
     }
 
     fn flush_energy(&mut self) {
-        let _ = save_energy_store(&self.energy_path, &self.energy);
+        if self.can_save {
+            let _ = save_energy_store(&self.energy_path, &self.energy);
+        }
         self.last_energy_save_ts = Instant::now();
     }
 
-    fn reset_energy(&mut self) {
-        let (day_key, month_key, year_key) = local_date_keys();
-        self.energy = EnergyStore {
-            day_key,
-            month_key,
-            year_key,
-            today_wh: 0.0,
-            month_wh: 0.0,
-            year_wh: 0.0,
-            daily_wh: std::collections::BTreeMap::new(),
-            monthly_wh: std::collections::BTreeMap::new(),
-            yearly_wh: std::collections::BTreeMap::new(),
-        };
+    fn reset_energy(&mut self) -> Result<(), String> {
         self.flush_energy();
+        keep_energy_before_reset(&self.energy_path)?;
+        let (day_key, month_key, year_key) = local_date_keys();
+        self.energy = EnergyStore::empty(&day_key, &month_key, &year_key);
+        self.can_save = true;
+        self.flush_energy();
+        Ok(())
     }
 
     fn recheck(&mut self, cfg: &AppConfig) -> TelemetrySnapshot {
-        self.cpu_temp.reinitialize();
+        self.cpu_temp.recheck();
         if self.gpu.sample().status == GpuStatus::Unavailable {
             self.gpu = create_gpu_provider();
         }
@@ -239,6 +270,11 @@ pub struct AppState {
     last_flyout_hide_ms: AtomicU64,
     last_bar_rect: Mutex<Option<PixelRect>>,
     last_theme_dark: AtomicBool,
+    /// Set while an update takes over: nothing may touch windows or data files any more.
+    handing_over: AtomicBool,
+    last_update_check: Mutex<Option<(Instant, updater::UpdateStatus)>>,
+    /// One message about damaged files, shown when the panel opens for the first time.
+    startup_notice: Mutex<Option<String>>,
 }
 
 fn now_ms() -> u64 {
@@ -256,11 +292,7 @@ fn initial_placeholder_snapshot() -> TelemetrySnapshot {
             usage_pct: 0.0,
             temp_c: None,
             max_core_temp_c: None,
-            temp_status: if autostart::is_process_elevated() {
-                TempStatus::MissingPawnio
-            } else {
-                TempStatus::NotElevated
-            },
+            temp_status: TempStatus::Waiting,
         },
         ram: read_ram_metrics(),
         gpu: GpuMetrics {
@@ -290,24 +322,8 @@ fn initial_placeholder_snapshot() -> TelemetrySnapshot {
             year_vnd: 0,
             effective_vnd_per_kwh: 3126,
             tariff_label: "EVN Bậc 3 (+8% VAT)".to_string(),
-            daily_history: Vec::new(),
-            monthly_history: Vec::new(),
-            yearly_history: Vec::new(),
         },
     }
-}
-
-fn collect_resource_dirs(app: &AppHandle) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.to_path_buf());
-        }
-    }
-    if let Ok(res_dir) = app.path().resource_dir() {
-        dirs.push(res_dir);
-    }
-    dirs
 }
 
 fn emit_visibility(app: &AppHandle, window: &'static str, visible: bool) {
@@ -377,6 +393,10 @@ pub fn toggle_flyout_impl(app: &AppHandle, force_open: Option<bool>) {
     let _ = flyout.show();
     let _ = flyout.set_focus();
     state.flyout_visible.store(true, Ordering::SeqCst);
+    // The panel got no readings while it was hidden.
+    if let Ok(latest) = state.latest.lock() {
+        let _ = app.emit_to("flyout", "telemetry-update", &*latest);
+    }
     emit_visibility(app, "flyout", true);
 }
 
@@ -459,7 +479,7 @@ fn get_config(state: tauri::State<'_, Arc<AppState>>) -> AppConfig {
         .unwrap_or_default()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn update_config(
     app: AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
@@ -471,7 +491,7 @@ fn update_config(
     if clean.autostart != prev_autostart {
         let exe_path = std::env::current_exe()
             .map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
-        let actual = autostart::set_autostart(clean.autostart, &exe_path)?;
+        let actual = autostart::set_enabled(clean.autostart, &exe_path)?;
         clean.autostart = actual;
     }
 
@@ -516,7 +536,7 @@ pub fn flush_energy_impl(app: &AppHandle) {
     };
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn recheck_sensors(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> TelemetrySnapshot {
     let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
     let snap = state
@@ -531,35 +551,64 @@ fn recheck_sensors(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> Te
     snap
 }
 
-#[tauri::command]
-fn reset_energy_stats(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> TelemetrySnapshot {
+#[tauri::command(async)]
+fn reset_energy_stats(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<TelemetrySnapshot, String> {
     let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
-    let snap = state
-        .engine
-        .lock()
-        .map(|mut e| {
-            e.reset_energy();
-            e.sample(&cfg)
-        })
-        .unwrap_or_else(|_| initial_placeholder_snapshot());
+    let snap = {
+        let mut engine = state.engine.lock().map_err(|_| "Ứng dụng đang bận, hãy thử lại.")?;
+        engine.reset_energy()?;
+        engine.sample(&cfg)
+    };
     if let Ok(mut latest) = state.latest.lock() {
         *latest = snap.clone();
     }
     let _ = app.emit("telemetry-update", &snap);
-    snap
+    Ok(snap)
+}
+
+#[tauri::command(async)]
+fn get_energy_history(state: tauri::State<'_, Arc<AppState>>) -> EnergyHistory {
+    let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let Ok(engine) = state.engine.lock() else {
+        return EnergyHistory::default();
+    };
+    let (daily, monthly, yearly) =
+        build_history_lists(&engine.energy, cfg.evn_tariff, cfg.custom_vnd_per_kwh);
+    EnergyHistory { daily, monthly, yearly }
+}
+
+#[tauri::command(async)]
+fn get_recent_load(state: tauri::State<'_, Arc<AppState>>) -> RecentLoad {
+    state.engine.lock().map(|e| e.recent.clone()).unwrap_or_default()
 }
 
 #[tauri::command]
-fn restart_as_admin(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+fn take_startup_notice(state: tauri::State<'_, Arc<AppState>>) -> Option<String> {
+    state.startup_notice.lock().ok().and_then(|mut n| n.take())
+}
+
+/// Installs or removes the small elevated reader. Windows asks for permission once.
+#[tauri::command(async)]
+fn set_cpu_sensor(app: AppHandle, enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe()
-        .map_err(|e| format!("Không xác định được file thực thi: {e}"))?;
-    // Release single-instance mutex before launching elevated child
-    state.instance_guard.release();
-    if let Err(err) = autostart::restart_as_admin(&exe) {
-        return Err(err);
-    }
-    app.exit(0);
-    Ok(())
+        .map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
+    let result = if enabled { sensor_host::install(&exe) } else { sensor_host::remove(&exe) };
+    // The permission dialog takes the focus, which closes the panel. Bring it back.
+    toggle_flyout_impl(&app, Some(true));
+    result
+}
+
+#[tauri::command]
+fn get_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[tauri::command]
+fn is_cpu_sensor_installed() -> bool {
+    sensor_host::is_installed()
 }
 
 #[tauri::command]
@@ -571,56 +620,96 @@ fn show_bar_context_menu(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn check_update(state: tauri::State<'_, Arc<AppState>>) -> updater::UpdateStatus {
-    let update_source = state
-        .config
-        .lock()
-        .map(|c| c.update_dir.clone())
-        .unwrap_or_else(|_| updater::default_update_dir());
-    let current_exe = std::env::current_exe().unwrap_or_default();
-    updater::check_for_update(&current_exe, env!("CARGO_PKG_VERSION"), &update_source)
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+const UPDATE_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// Opening the panel asks this often, GitHub is asked at most every few hours.
+#[tauri::command(async)]
+fn check_update(state: tauri::State<'_, Arc<AppState>>, force: bool) -> updater::UpdateStatus {
+    if !force {
+        if let Some((at, st)) = state.last_update_check.lock().ok().and_then(|g| g.clone()) {
+            let keep = match st.state {
+                updater::UpdateState::Failed => UPDATE_RETRY_AFTER,
+                _ => UPDATE_CHECK_EVERY,
+            };
+            if at.elapsed() < keep {
+                return st;
+            }
+        }
+    }
+    let status = updater::status_from(env!("CARGO_PKG_VERSION"), &updater::fetch_manifest());
+    if let Ok(mut last) = state.last_update_check.lock() {
+        *last = Some((Instant::now(), status.clone()));
+    }
+    status
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_update(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
-    let update_source = state
-        .config
-        .lock()
-        .map(|c| c.update_dir.clone())
-        .unwrap_or_else(|_| updater::default_update_dir());
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("Không xác định được file thực thi hiện tại: {e}"))?;
-    let status = updater::check_for_update(&current_exe, env!("CARGO_PKG_VERSION"), &update_source);
-    if !status.has_update {
-        return Err(format!(
-            "Bạn đang dùng phiên bản mới nhất (v{}).",
-            status.current_version
-        ));
+    if state.handing_over.swap(true, Ordering::SeqCst) {
+        return Ok(());
     }
-
-    let (source_exe, cleanup_source) =
-        updater::prepare_update_binary(&update_source, status.latest_sha256.as_deref())?;
-
-    // Save energy & release single-instance lock cleanly before self-replacing
-    flush_energy_impl(&app);
-    state.instance_guard.release();
-    updater::launch_self_update(&source_exe, &current_exe, cleanup_source)?;
-    app.exit(0);
+    let prepared = (|| {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let manifest = updater::fetch_manifest()?;
+        if !updater::is_newer(env!("CARGO_PKG_VERSION"), &manifest.version) {
+            return Err("Bạn đang dùng bản mới nhất.".to_string());
+        }
+        let mut last_pct = 0;
+        let bytes = updater::download(&manifest, |done, total| {
+            let pct = (done * 100).checked_div(total).unwrap_or(0);
+            if pct != last_pct {
+                last_pct = pct;
+                let _ = app.emit("update-progress", pct);
+            }
+        })?;
+        updater::replace_exe(&exe, &bytes)?;
+        Ok(exe)
+    })();
+    let exe = match prepared {
+        Ok(exe) => exe,
+        Err(e) => {
+            state.handing_over.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    hand_over(app.clone(), Arc::clone(&state), exe);
     Ok(())
+}
+
+/// Clears everything the new version needs for itself, starts it and leaves.
+fn hand_over(app: AppHandle, state: Arc<AppState>, exe: PathBuf) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        if let Ok(mut engine) = state.engine.lock() {
+            engine.flush_energy();
+            engine.can_save = false;
+        }
+        for label in ["flyout", "bar"] {
+            if let Some(win) = app.get_webview_window(label) {
+                let _ = win.destroy();
+            }
+        }
+        let _ = app.remove_tray_by_id(tray::TRAY_ID);
+        // Two versions must not share one running WebView2, give it time to close.
+        std::thread::sleep(Duration::from_millis(1500));
+        state.instance_guard.release();
+        updater::launch_and_watch(&exe);
+        app.exit(0);
+    });
 }
 
 #[tauri::command]
 fn open_energy_folder(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
     if let Some(dir) = state.config_path.parent() {
-        autostart::open_url_in_browser(&dir.to_string_lossy())?;
+        winutil::open_with_shell(&dir.to_string_lossy())?;
     }
     Ok(())
 }
 
 #[tauri::command]
 fn open_pawnio_website() -> Result<(), String> {
-    autostart::open_url_in_browser("https://pawnio.eu")
+    winutil::open_with_shell("https://pawnio.eu")
 }
 
 #[tauri::command]
@@ -644,11 +733,12 @@ fn spawn_background_loops(app: AppHandle, state: Arc<AppState>) {
     let app_t = app.clone();
     let state_t = Arc::clone(&state);
     std::thread::spawn(move || loop {
+        if state_t.handing_over.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         let cfg = state_t.config.lock().map(|c| c.clone()).unwrap_or_default();
         let interval_ms = cfg.refresh_ms.max(500);
-
-        let any_visible = state_t.bar_visible.load(Ordering::SeqCst)
-            || state_t.flyout_visible.load(Ordering::SeqCst);
 
         // Always sample so Wh/kWh electricity accumulation stays accurate even during fullscreen games
         if let Ok(mut eng) = state_t.engine.lock() {
@@ -656,8 +746,13 @@ fn spawn_background_loops(app: AppHandle, state: Arc<AppState>) {
             if let Ok(mut latest) = state_t.latest.lock() {
                 *latest = snap.clone();
             }
-            if any_visible {
-                let _ = app_t.emit("telemetry-update", &snap);
+            // A hidden window does not need to be woken up every second.
+            for (label, visible) in
+                [("bar", &state_t.bar_visible), ("flyout", &state_t.flyout_visible)]
+            {
+                if visible.load(Ordering::SeqCst) {
+                    let _ = app_t.emit_to(label, "telemetry-update", &snap);
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(interval_ms));
@@ -672,6 +767,10 @@ fn spawn_background_loops(app: AppHandle, state: Arc<AppState>) {
         let mut tick_count: u64 = 0;
 
         loop {
+            if state_d.handing_over.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
             tick_count = tick_count.wrapping_add(1);
             let mut own_hwnds = Vec::with_capacity(2);
             let bar_hwnd = app_d
@@ -736,7 +835,7 @@ fn spawn_background_loops(app: AppHandle, state: Arc<AppState>) {
             }
 
             // Check Windows theme every ~3s
-            if tick_count % 10 == 0 {
+            if tick_count.is_multiple_of(10) {
                 let mode = state_d
                     .config
                     .lock()
@@ -756,11 +855,50 @@ fn spawn_background_loops(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
+/// Up to 1.2.5 the scheduled task started the whole program as administrator. When that happens
+/// with this version, set up the separate reader once and continue with normal rights.
+/// Returns true when a normal copy has taken over.
+fn migrate_from_elevated_autostart(guard: &InstanceGuard) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    if !winutil::is_process_elevated() || !autostart::legacy_task_points_to(&exe) {
+        return false;
+    }
+    // On any failure the old task stays, so nothing the user relies on disappears.
+    if sensor_host::install(&exe).is_err() {
+        return false;
+    }
+    guard.release();
+    winutil::launch_as_desktop_user(&exe).is_ok()
+}
+
+fn startup_notice(energy: LoadHealth, config_damaged: bool) -> Option<String> {
+    let text = match energy {
+        LoadHealth::Restored => "Lịch sử điện bị hỏng, đã khôi phục từ bản sao lưu.",
+        LoadHealth::Lost => "Lịch sử điện bị hỏng và không khôi phục được. File hỏng vẫn được giữ lại trong thư mục dữ liệu.",
+        LoadHealth::Locked => "Windows đang khoá file lịch sử điện. Số liệu lần chạy này sẽ không được lưu, hãy mở lại PulseBar.",
+        LoadHealth::Fine if config_damaged => "File cài đặt bị hỏng. Những mục còn đọc được đã được giữ lại.",
+        LoadHealth::Fine => return None,
+    };
+    Some(text.to_string())
+}
+
 pub fn run() {
-    let Some(instance_guard) = InstanceGuard::acquire() else {
+    let arg = std::env::args().nth(1);
+    if let Some(code) = sensor_host::dispatch(arg.as_deref()) {
+        std::process::exit(code);
+    }
+
+    let Some(mut instance_guard) = InstanceGuard::acquire() else {
         // Another PulseBar instance is already running in this session
         return;
     };
+    if migrate_from_elevated_autostart(&instance_guard) {
+        return;
+    }
+    if instance_guard.is_released() {
+        let Some(again) = InstanceGuard::acquire() else { return };
+        instance_guard = again;
+    }
 
     tauri::Builder::default()
         .on_menu_event(|app, event| {
@@ -768,14 +906,30 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            // WebView2 refuses to share one folder between processes with different rights, and the
+            // elevated version 1.2.5 may still be closing when this one starts.
+            let local_data = app.path().app_local_data_dir()?;
+            let webview_dir = local_data.join(if winutil::is_process_elevated() {
+                "webview-admin"
+            } else {
+                "webview"
+            });
             let config_path = default_config_path();
-            let mut cfg = load_config(&config_path);
-            cfg.autostart = autostart::is_autostart_enabled();
+            let (mut cfg, config_damaged) = load_config(&config_path);
+            if let Ok(exe) = std::env::current_exe() {
+                autostart::repair_moved_entry(&exe);
+                cfg.autostart = autostart::is_enabled(&exe);
+                std::thread::spawn(move || {
+                    std::thread::sleep(updater::HEALTHY_AFTER);
+                    updater::discard_backup(&exe);
+                    // Browser cache of older versions, never holds user data.
+                    let _ = std::fs::remove_dir_all(local_data.join("EBWebView"));
+                });
+            }
             let is_dark = resolve_is_dark_theme(cfg.theme);
 
-            let resource_dirs = collect_resource_dirs(&handle);
             let energy_path = config_path.with_file_name("energy.json");
-            let mut engine = SensorEngine::new(resource_dirs, energy_path);
+            let (mut engine, energy_health) = SensorEngine::new(energy_path);
             let first_snap = engine.sample(&cfg);
 
             let state = Arc::new(AppState {
@@ -790,12 +944,16 @@ pub fn run() {
                 last_flyout_hide_ms: AtomicU64::new(0),
                 last_bar_rect: Mutex::new(None),
                 last_theme_dark: AtomicBool::new(is_dark),
+                handing_over: AtomicBool::new(false),
+                last_update_check: Mutex::new(None),
+                startup_notice: Mutex::new(startup_notice(energy_health, config_damaged)),
             });
             app.manage(Arc::clone(&state));
 
             // Create taskbar bar window
             let bar = WebviewWindowBuilder::new(app, "bar", WebviewUrl::App("index.html".into()))
                 .title("PulseBar")
+                .data_directory(webview_dir.clone())
                 .inner_size(BAR_WIDTH_LOGICAL as f64, BAR_HEIGHT_LOGICAL as f64)
                 .transparent(true)
                 .decorations(false)
@@ -815,6 +973,7 @@ pub fn run() {
             let flyout =
                 WebviewWindowBuilder::new(app, "flyout", WebviewUrl::App("flyout.html".into()))
                     .title("PulseBar — Chi tiết")
+                    .data_directory(webview_dir)
                     .inner_size(FLYOUT_WIDTH_LOGICAL as f64, FLYOUT_HEIGHT_LOGICAL as f64)
                     .transparent(true)
                     .decorations(false)
@@ -855,13 +1014,24 @@ pub fn run() {
             check_update,
             apply_update,
             open_energy_folder,
-            restart_as_admin,
+            get_energy_history,
+            get_recent_load,
+            get_version,
+            take_startup_notice,
+            set_cpu_sensor,
+            is_cpu_sensor_installed,
             show_bar_context_menu,
             open_pawnio_website,
             reanchor_bar,
             toggle_bar_visibility,
             exit_app
         ])
-        .run(tauri::generate_context!())
-        .expect("Lỗi khởi chạy PulseBar");
+        .build(tauri::generate_context!())
+        .expect("Lỗi khởi chạy PulseBar")
+        .run(|_app, event| {
+            // During an update both windows are gone while the new version is being watched.
+            if let RunEvent::ExitRequested { code: None, api, .. } = event {
+                api.prevent_exit();
+            }
+        });
 }
