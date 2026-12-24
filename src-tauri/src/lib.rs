@@ -906,6 +906,14 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            // WebView2 refuses to share one folder between processes with different rights, and the
+            // elevated version 1.2.5 may still be closing when this one starts.
+            let local_data = app.path().app_local_data_dir()?;
+            let webview_dir = local_data.join(if winutil::is_process_elevated() {
+                "webview-admin"
+            } else {
+                "webview"
+            });
             let config_path = default_config_path();
             let (mut cfg, config_damaged) = load_config(&config_path);
             if let Ok(exe) = std::env::current_exe() {
@@ -914,6 +922,8 @@ pub fn run() {
                 std::thread::spawn(move || {
                     std::thread::sleep(updater::HEALTHY_AFTER);
                     updater::discard_backup(&exe);
+                    // Browser cache of older versions, never holds user data.
+                    let _ = std::fs::remove_dir_all(local_data.join("EBWebView"));
                 });
             }
             let is_dark = resolve_is_dark_theme(cfg.theme);
@@ -943,6 +953,7 @@ pub fn run() {
             // Create taskbar bar window
             let bar = WebviewWindowBuilder::new(app, "bar", WebviewUrl::App("index.html".into()))
                 .title("PulseBar")
+                .data_directory(webview_dir.clone())
                 .inner_size(BAR_WIDTH_LOGICAL as f64, BAR_HEIGHT_LOGICAL as f64)
                 .transparent(true)
                 .decorations(false)
@@ -962,6 +973,7 @@ pub fn run() {
             let flyout =
                 WebviewWindowBuilder::new(app, "flyout", WebviewUrl::App("flyout.html".into()))
                     .title("PulseBar — Chi tiết")
+                    .data_directory(webview_dir)
                     .inner_size(FLYOUT_WIDTH_LOGICAL as f64, FLYOUT_HEIGHT_LOGICAL as f64)
                     .transparent(true)
                     .decorations(false)
