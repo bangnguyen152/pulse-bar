@@ -3,6 +3,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Wry};
 
+pub const TRAY_ID: &str = "pulsebar-tray";
+
 pub fn build_context_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let open_item = MenuItem::with_id(app, "open_flyout", "Mở bảng chi tiết", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "open_settings", "Cài đặt", true, None::<&str>)?;
@@ -43,7 +45,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = build_context_menu(app)?;
     let icon = Image::from_bytes(include_bytes!("../icons/icon.png"))?;
 
-    TrayIconBuilder::with_id("pulsebar-tray")
+    TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip("PulseBar — Giám sát CPU / RAM / GPU")
         .menu(&menu)

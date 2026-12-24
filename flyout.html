@@ -3,316 +3,210 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PulseBar — Chi tiết phần cứng</title>
+    <title>PulseBar</title>
     <link rel="stylesheet" href="/src/styles/tokens.css" />
     <link rel="stylesheet" href="/src/styles/flyout.css" />
   </head>
   <body>
-    <div id="flyout-shell" class="flyout-shell">
-      <div class="aurora-glow" id="aurora-glow"></div>
-      <canvas id="snow-canvas" class="snow-canvas" aria-hidden="true"></canvas>
+    <div class="shell">
+      <canvas id="snow" class="snow" aria-hidden="true"></canvas>
 
-      <div class="flyout-inner">
-        <header class="flyout-header">
-          <div class="brand-wrap">
-            <span class="live-dot" id="live-dot"></span>
-            <span class="brand-name">PulseBar</span>
-            <span class="health-pill" id="health-pill">Đang theo dõi</span>
+      <header class="top">
+        <button id="btn-back" class="icon-btn" type="button" aria-label="Quay lại" hidden>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" /></svg>
+        </button>
+        <h1 id="title">PulseBar</h1>
+        <span id="status" class="status"></span>
+        <button id="btn-update" class="icon-btn" type="button" aria-label="Kiểm tra bản mới" title="Kiểm tra bản mới">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3" /></svg>
+        </button>
+        <button id="btn-settings" class="icon-btn" type="button" aria-label="Cài đặt" title="Cài đặt">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2 5h6M12 5h2M2 11h2M8 11h6" /><circle cx="10" cy="5" r="1.8" /><circle cx="6" cy="11" r="1.8" />
+          </svg>
+        </button>
+      </header>
+
+      <div id="toast" class="toast" role="status" hidden></div>
+
+      <main id="view-main" class="view">
+        <div id="notice-update" class="notice" hidden>
+          <div class="notice-text">
+            <strong id="update-title"></strong>
+            <span id="update-notes"></span>
           </div>
-          <div class="header-actions">
-            <button id="btn-update" class="icon-btn update-btn" type="button" title="Kiểm tra & cập nhật bản mới">
-              <span class="update-icon">↻</span>
-              <span id="update-dot" class="update-dot hidden"></span>
-            </button>
-            <button id="btn-settings" class="icon-btn" type="button" title="Cài đặt">⚙</button>
-          </div>
-        </header>
-
-        <div id="global-toast" class="global-toast hidden"></div>
-
-        <div id="views-viewport" class="views-viewport">
-          <!-- Main Telemetry View -->
-          <section class="view-pane is-active" id="view-main">
-            <div id="sensor-banner" class="sensor-banner hidden">
-              <div class="banner-text" id="banner-text"></div>
-              <div class="banner-actions" id="banner-actions"></div>
-            </div>
-
-            <div class="gauges-grid">
-              <!-- CPU Gauge -->
-              <article class="gauge-card" style="--delay: 0ms">
-                <svg class="semi-svg" viewBox="0 0 100 62" aria-label="CPU">
-                  <path class="semi-track" d="M 12 52 A 38 38 0 0 1 88 52" />
-                  <path class="semi-arc" id="fg-arc-cpu" d="M 12 52 A 38 38 0 0 1 88 52" />
-                  <circle class="semi-tip" id="fg-tip-cpu" cx="12" cy="52" r="3.4" />
-                  <text class="semi-main tnum" id="fg-cpu-temp" x="50" y="39">—°</text>
-                  <text class="semi-sub tnum" id="fg-cpu-use" x="50" y="54">0%</text>
-                </svg>
-                <div class="gauge-title">CPU</div>
-                <div class="gauge-hw" id="hw-cpu-name">CPU</div>
-              </article>
-
-              <!-- RAM Gauge -->
-              <article class="gauge-card" style="--delay: 45ms">
-                <svg class="semi-svg" viewBox="0 0 100 62" aria-label="RAM">
-                  <path class="semi-track" d="M 12 52 A 38 38 0 0 1 88 52" />
-                  <path class="semi-arc" id="fg-arc-ram" d="M 12 52 A 38 38 0 0 1 88 52" />
-                  <circle class="semi-tip" id="fg-tip-ram" cx="12" cy="52" r="3.4" />
-                  <text class="semi-main tnum" id="fg-ram-gb" x="50" y="39">0.0G</text>
-                  <text class="semi-sub tnum" id="fg-ram-use" x="50" y="54">0%</text>
-                </svg>
-                <div class="gauge-title">RAM</div>
-                <div class="gauge-hw" id="hw-ram-total">0 GB</div>
-              </article>
-
-              <!-- GPU Gauge -->
-              <article class="gauge-card" style="--delay: 90ms">
-                <svg class="semi-svg" viewBox="0 0 100 62" aria-label="GPU">
-                  <path class="semi-track" d="M 12 52 A 38 38 0 0 1 88 52" />
-                  <path class="semi-arc" id="fg-arc-gpu" d="M 12 52 A 38 38 0 0 1 88 52" />
-                  <circle class="semi-tip" id="fg-tip-gpu" cx="12" cy="52" r="3.4" />
-                  <text class="semi-main tnum" id="fg-gpu-temp" x="50" y="39">—°</text>
-                  <text class="semi-sub tnum" id="fg-gpu-use" x="50" y="54">0%</text>
-                </svg>
-                <div class="gauge-title">GPU</div>
-                <div class="gauge-hw" id="hw-gpu-name">GPU</div>
-              </article>
-            </div>
-
-            <!-- Detailed Bars Card -->
-            <div class="detail-card">
-              <div class="bar-row">
-                <div class="bar-meta tnum">
-                  <span>VRAM GPU</span>
-                  <span id="txt-vram">—</span>
-                </div>
-                <div class="prog-track">
-                  <div class="prog-fill" id="prog-vram"></div>
-                </div>
-              </div>
-
-              <div class="bar-row">
-                <div class="bar-meta tnum">
-                  <span>RAM hệ thống</span>
-                  <span id="txt-ram-detail">—</span>
-                </div>
-                <div class="prog-track">
-                  <div class="prog-fill" id="prog-ram"></div>
-                </div>
-              </div>
-
-              <div class="detail-footer tnum">
-                <span id="txt-cpu-extra">Đỉnh nhân CPU: —</span>
-                <span id="txt-gpu-extra">GPU: —</span>
-              </div>
-            </div>
-
-            <!-- Power & EVN Electricity Cost Card -->
-            <div class="power-card">
-              <div class="power-head tnum">
-                <div class="power-title-wrap">
-                  <span class="power-bolt">⚡</span>
-                  <span class="power-title">Điện năng PC</span>
-                  <button type="button" id="btn-open-history" class="history-chip">Lịch sử ›</button>
-                </div>
-                <span class="power-watts" id="txt-wall-w">— W</span>
-              </div>
-              <div class="power-breakdown tnum" id="txt-power-break">
-                CPU —W · GPU —W · Nền —W · PSU —%
-              </div>
-              <div class="power-stats-grid tnum">
-                <div class="power-stat-box">
-                  <div class="power-stat-label">Hôm nay</div>
-                  <div class="power-stat-vnd" id="txt-today-vnd">0 đ</div>
-                  <div class="power-stat-kwh" id="txt-today-kwh">0.000 kWh</div>
-                </div>
-                <div class="power-stat-box">
-                  <div class="power-stat-label">Tháng này</div>
-                  <div class="power-stat-vnd" id="txt-month-vnd">0 đ</div>
-                  <div class="power-stat-kwh" id="txt-month-kwh">0.00 kWh</div>
-                </div>
-                <div class="power-stat-box">
-                  <div class="power-stat-label">Năm nay</div>
-                  <div class="power-stat-vnd" id="txt-year-vnd">0 đ</div>
-                  <div class="power-stat-kwh" id="txt-year-kwh">0.00 kWh</div>
-                </div>
-              </div>
-              <div class="power-foot tnum" id="txt-tariff-foot">
-                EVN Bậc 3 (+8% VAT) · 3.126 đ/kWh
-              </div>
-            </div>
-
-            <!-- Thermal Legend Strip -->
-            <div class="thermal-legend">
-              <span>Lạnh</span>
-              <div class="legend-gradient"></div>
-              <span>Nóng</span>
-            </div>
-          </section>
-
-          <!-- Daily, Monthly & Yearly Electricity History View -->
-          <section class="view-pane history-pane" id="view-history">
-            <div class="history-top">
-              <div>
-                <div class="history-title">Lịch sử điện năng PC</div>
-                <div class="history-sub tnum" id="txt-history-tariff">EVN Bậc 3 (+8% VAT) · 3.126 đ/kWh</div>
-              </div>
-              <div class="seg-control compact history-tabs" id="history-tabs">
-                <button type="button" data-htab="daily" class="active">Ngày</button>
-                <button type="button" data-htab="monthly">Tháng</button>
-                <button type="button" data-htab="yearly">Năm</button>
-              </div>
-            </div>
-
-            <div class="history-summary-grid tnum">
-              <div class="history-summary-card">
-                <span class="power-stat-label">Tháng này</span>
-                <strong id="hist-cur-month-vnd">0 đ</strong>
-                <span class="power-stat-kwh" id="hist-cur-month-kwh">0.00 kWh</span>
-              </div>
-              <div class="history-summary-card">
-                <span class="power-stat-label">Tổng năm nay</span>
-                <strong id="hist-cur-year-vnd">0 đ</strong>
-                <span class="power-stat-kwh" id="hist-cur-year-kwh">0.00 kWh</span>
-              </div>
-            </div>
-
-            <div id="history-month-filter-wrap" class="history-filter-row">
-              <span class="setting-label">Lọc theo tháng</span>
-              <select id="sel-history-month" class="select-input history-month-select">
-                <option value="all">Tất cả các ngày</option>
-              </select>
-            </div>
-
-            <div id="history-list" class="history-list tnum"></div>
-
-            <div class="history-note">
-              <span>Lưu tự động hàng ngày tại <code>energy.json</code> (offline).</span>
-              <button type="button" id="btn-open-energy-dir" class="mini-link">Mở thư mục</button>
-            </div>
-          </section>
-
-          <!-- Inline Settings View -->
-          <section class="view-pane settings-pane" id="view-settings">
-            <div class="setting-group">
-              <label class="setting-label">Hiệu ứng tuyết rơi</label>
-              <div class="seg-control" data-setting="snow_density">
-                <button type="button" data-val="off">Tắt</button>
-                <button type="button" data-val="light">Nhẹ</button>
-                <button type="button" data-val="normal">Đẹp</button>
-                <button type="button" data-val="heavy">Nhiều</button>
-              </div>
-            </div>
-
-            <div class="setting-group">
-              <label class="setting-label">Chuyển động mượt</label>
-              <div class="seg-control" data-setting="motion_mode">
-                <button type="button" data-val="monitor_fps">Theo FPS màn hình</button>
-                <button type="button" data-val="eco">Tiết kiệm</button>
-              </div>
-            </div>
-
-            <div class="setting-group">
-              <div class="setting-row-head">
-                <label class="setting-label" for="inp-nudge">Tinh chỉnh vị trí (bên trái ^)</label>
-                <div class="nudge-right">
-                  <span class="tnum muted" id="val-nudge">0px</span>
-                  <button type="button" id="btn-reset-nudge" class="mini-link">Đặt lại</button>
-                </div>
-              </div>
-              <input id="inp-nudge" type="range" min="-40" max="40" step="1" value="0" />
-            </div>
-
-            <div class="setting-two-col">
-              <div class="setting-group">
-                <label class="setting-label">Cập nhật</label>
-                <div class="seg-control compact" data-setting="refresh_ms">
-                  <button type="button" data-val="500">0.5s</button>
-                  <button type="button" data-val="1000">1s</button>
-                  <button type="button" data-val="2000">2s</button>
-                </div>
-              </div>
-
-              <div class="setting-group">
-                <label class="setting-label">Giao diện</label>
-                <div class="seg-control compact" data-setting="theme">
-                  <button type="button" data-val="auto">Tự động</button>
-                  <button type="button" data-val="dark">Tối</button>
-                  <button type="button" data-val="light">Sáng</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="setting-two-col">
-              <div class="setting-group">
-                <label class="setting-label" for="inp-warn">Ngưỡng ấm (°C)</label>
-                <input id="inp-warn" class="num-input tnum" type="number" min="45" max="90" value="70" />
-              </div>
-              <div class="setting-group">
-                <label class="setting-label" for="inp-hot">Ngưỡng nóng (°C)</label>
-                <input id="inp-hot" class="num-input tnum" type="number" min="55" max="100" value="85" />
-              </div>
-            </div>
-
-            <!-- Electricity & PSU Settings -->
-            <div class="setting-group">
-              <div class="setting-row-head">
-                <label class="setting-label" for="sel-evn">Giá điện EVN (nhà dân, +8% VAT)</label>
-                <button type="button" id="btn-reset-energy" class="mini-link">Đặt lại kWh</button>
-              </div>
-              <select id="sel-evn" class="select-input">
-                <option value="tier1">Bậc 1 (0–100 kWh · 2.053 đ)</option>
-                <option value="tier2">Bậc 2 (101–200 kWh · 2.472 đ)</option>
-                <option value="tier3">Bậc 3 (201–400 kWh · 3.126 đ)</option>
-                <option value="tier4">Bậc 4 (401–700 kWh · 3.732 đ)</option>
-                <option value="tier5">Bậc 5 (&gt;700 kWh · 4.152 đ)</option>
-                <option value="progressive5_tier">Lũy tiến 5 bậc EVN (riêng PC)</option>
-                <option value="custom">Tự nhập đơn giá (đ/kWh)</option>
-              </select>
-            </div>
-
-            <div id="custom-price-wrap" class="setting-group hidden">
-              <label class="setting-label" for="inp-custom-vnd">Đơn giá tùy chỉnh (đ/kWh đã gồm VAT)</label>
-              <input id="inp-custom-vnd" class="num-input tnum" type="number" min="500" max="20000" step="50" value="3126" />
-            </div>
-
-            <div class="setting-two-col">
-              <div class="setting-group">
-                <label class="setting-label" for="inp-psu-w">Nguồn PSU (W)</label>
-                <input id="inp-psu-w" class="num-input tnum" type="number" min="300" max="2000" step="50" value="750" />
-              </div>
-              <div class="setting-group">
-                <label class="setting-label" for="sel-psu-rating">Chuẩn nguồn 80+</label>
-                <select id="sel-psu-rating" class="select-input">
-                  <option value="standard">80+ Thường</option>
-                  <option value="bronze230v">80+ Bronze (VSP)</option>
-                  <option value="gold">80+ Gold</option>
-                  <option value="platinum">80+ Platinum</option>
-                </select>
-              </div>
-            </div>
-
-            <label class="toggle-row">
-              <span>Tự khởi động cùng Windows (không hỏi UAC)</span>
-              <input id="inp-autostart" type="checkbox" />
-              <span class="switch-ui"></span>
-            </label>
-
-            <div class="setting-group">
-              <label class="setting-label" for="inp-update-source">Nguồn cập nhật (Thư mục hoặc Link GitHub Releases)</label>
-              <input id="inp-update-source" class="num-input" type="text" placeholder="Thư mục cục bộ hoặc link GitHub Releases" />
-            </div>
-
-            <div id="settings-toast" class="settings-toast hidden"></div>
-
-            <div class="settings-actions">
-              <button type="button" id="btn-reanchor" class="ghost-btn">Căn lại vị trí</button>
-              <button type="button" id="btn-exit" class="danger-btn">Thoát PulseBar</button>
-            </div>
-            <div class="version-foot tnum" id="txt-version-foot">Phiên bản v1.1.0 · Portable Offline</div>
-          </section>
+          <button id="btn-apply" class="btn primary" type="button">Cập nhật</button>
         </div>
-      </div>
+        <div id="notice-sensor" class="notice" hidden>
+          <div class="notice-text"><strong id="sensor-title"></strong><span id="sensor-text"></span></div>
+          <button id="btn-sensor" class="btn" type="button"></button>
+        </div>
+
+        <section class="part" id="part-cpu" aria-label="CPU">
+          <div class="part-name"><h2>CPU</h2><p data-f="model"></p><p data-f="detail"></p></div>
+          <svg class="spark" viewBox="0 0 92 40" aria-hidden="true"><polyline /></svg>
+          <div class="part-value num"><b data-f="main"></b><span data-f="sub"></span></div>
+        </section>
+        <section class="part" id="part-ram" aria-label="RAM">
+          <div class="part-name"><h2>RAM</h2><p data-f="model"></p><p data-f="detail"></p></div>
+          <svg class="spark" viewBox="0 0 92 40" aria-hidden="true"><polyline /></svg>
+          <div class="part-value num"><b data-f="main"></b><span data-f="sub"></span></div>
+        </section>
+        <section class="part" id="part-gpu" aria-label="GPU">
+          <div class="part-name"><h2>GPU</h2><p data-f="model"></p><p data-f="detail"></p></div>
+          <svg class="spark" viewBox="0 0 92 40" aria-hidden="true"><polyline /></svg>
+          <div class="part-value num"><b data-f="main"></b><span data-f="sub"></span></div>
+        </section>
+
+        <section class="power" aria-label="Điện năng">
+          <div class="power-head">
+            <h2>Điện cả máy đang dùng</h2>
+            <span class="power-now num"><b id="watts">–</b> W</span>
+          </div>
+          <div class="split" aria-hidden="true">
+            <i data-part="cpu"></i><i data-part="gpu"></i><i data-part="base"></i><i data-part="loss"></i>
+          </div>
+          <ul class="legend">
+            <li data-part="cpu">CPU <span class="num"></span></li>
+            <li data-part="gpu">GPU <span class="num"></span></li>
+            <li data-part="base" title="Mainboard, ổ đĩa, quạt và RAM, tính theo mức ước lượng">Còn lại <span class="num"></span></li>
+            <li data-part="loss" title="Phần nguồn máy tính biến thành nhiệt">Hao phí <span class="num"></span></li>
+          </ul>
+          <dl class="cost">
+            <div><dt>Hôm nay</dt><dd class="num" id="today-vnd"></dd><dd class="num sub" id="today-kwh"></dd></div>
+            <div><dt>Tháng này</dt><dd class="num" id="month-vnd"></dd><dd class="num sub" id="month-kwh"></dd></div>
+            <div><dt>Năm nay</dt><dd class="num" id="year-vnd"></dd><dd class="num sub" id="year-kwh"></dd></div>
+          </dl>
+          <div class="power-foot">
+            <span id="tariff"></span>
+            <button id="btn-history" class="link" type="button">Xem lịch sử</button>
+          </div>
+        </section>
+      </main>
+
+      <section id="view-history" class="view" aria-label="Lịch sử điện" hidden>
+        <div class="history-bar">
+          <div class="seg" role="tablist" id="history-tabs">
+            <button type="button" role="tab" data-tab="daily">Ngày</button>
+            <button type="button" role="tab" data-tab="monthly">Tháng</button>
+            <button type="button" role="tab" data-tab="yearly">Năm</button>
+          </div>
+          <select id="sel-month" aria-label="Chọn tháng"></select>
+        </div>
+        <ul id="history-list" class="history"></ul>
+        <div class="power-foot">
+          <span>Chỉ lưu trên máy này</span>
+          <button id="btn-folder" class="link" type="button">Mở thư mục dữ liệu</button>
+        </div>
+      </section>
+
+      <section id="view-settings" class="view" aria-label="Cài đặt" hidden>
+        <h2>Hiển thị</h2>
+        <div class="field">
+          <span id="l-theme">Giao diện</span>
+          <div class="seg" role="group" aria-labelledby="l-theme" data-setting="theme">
+            <button type="button" data-val="auto">Theo Windows</button>
+            <button type="button" data-val="light">Sáng</button>
+            <button type="button" data-val="dark">Tối</button>
+          </div>
+        </div>
+        <div class="field">
+          <span id="l-snow">Tuyết rơi</span>
+          <div class="seg" role="group" aria-labelledby="l-snow" data-setting="snow_density">
+            <button type="button" data-val="off">Tắt</button>
+            <button type="button" data-val="light">Ít</button>
+            <button type="button" data-val="normal">Vừa</button>
+            <button type="button" data-val="heavy">Nhiều</button>
+          </div>
+        </div>
+        <div class="field">
+          <span id="l-motion">Chuyển động</span>
+          <div class="seg" role="group" aria-labelledby="l-motion" data-setting="motion_mode">
+            <button type="button" data-val="monitor_fps">Mượt</button>
+            <button type="button" data-val="eco">Tiết kiệm</button>
+          </div>
+        </div>
+        <div class="field">
+          <span id="l-refresh">Đo lại sau mỗi</span>
+          <div class="seg" role="group" aria-labelledby="l-refresh" data-setting="refresh_ms">
+            <button type="button" data-val="500">0,5 giây</button>
+            <button type="button" data-val="1000">1 giây</button>
+            <button type="button" data-val="2000">2 giây</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="nudge">Vị trí thanh</label>
+          <div class="nudge">
+            <input id="nudge" type="range" min="-40" max="40" step="1" />
+            <output id="nudge-val" class="num" for="nudge"></output>
+            <button id="btn-nudge-reset" class="link" type="button">Về giữa</button>
+          </div>
+        </div>
+
+        <h2>Nhiệt độ</h2>
+        <label class="toggle">
+          <span>Đọc nhiệt độ CPU<small>Cài một bộ đọc nhỏ vào Program Files. Windows hỏi quyền một lần, PulseBar vẫn chạy với quyền thường.</small></span>
+          <input id="sensor" type="checkbox" role="switch" />
+        </label>
+        <div class="field">
+          <label for="warn">Báo ấm từ (°C)</label>
+          <input id="warn" class="num" type="number" min="45" max="90" data-num="warn_temp_c" />
+        </div>
+        <div class="field">
+          <label for="hot">Báo nóng từ (°C)</label>
+          <input id="hot" class="num" type="number" min="50" max="100" data-num="hot_temp_c" />
+        </div>
+
+        <h2>Tiền điện</h2>
+        <div class="field">
+          <label for="tariff-sel">Giá điện</label>
+          <select id="tariff-sel" data-select="evn_tariff">
+            <option value="tier1">Bậc 1, 2.053 đ (0–100 kWh)</option>
+            <option value="tier2">Bậc 2, 2.472 đ (101–200 kWh)</option>
+            <option value="tier3">Bậc 3, 3.126 đ (201–400 kWh)</option>
+            <option value="tier4">Bậc 4, 3.732 đ (401–700 kWh)</option>
+            <option value="tier5">Bậc 5, 4.152 đ (trên 700 kWh)</option>
+            <option value="progressive5_tier">Lũy tiến, tính riêng PC</option>
+            <option value="custom">Tự nhập</option>
+          </select>
+        </div>
+        <div class="field" id="custom-field">
+          <label for="custom">Giá tự nhập (đ/kWh)</label>
+          <input id="custom" class="num" type="number" min="500" max="20000" step="50" data-num="custom_vnd_per_kwh" />
+        </div>
+        <div class="field">
+          <label for="psu">Công suất nguồn (W)</label>
+          <input id="psu" class="num" type="number" min="300" max="2000" step="50" data-num="psu_watts" />
+        </div>
+        <div class="field">
+          <label for="rating">Chuẩn nguồn</label>
+          <select id="rating" data-select="psu_rating">
+            <option value="standard">80+ thường</option>
+            <option value="bronze230v">80+ Bronze</option>
+            <option value="gold">80+ Gold</option>
+            <option value="platinum">80+ Platinum</option>
+          </select>
+        </div>
+        <div class="field">
+          <span>Lịch sử điện</span>
+          <button id="btn-reset" class="btn" type="button">Xoá lịch sử</button>
+        </div>
+
+        <h2>Ứng dụng</h2>
+        <label class="toggle">
+          <span>Mở cùng Windows</span>
+          <input id="autostart" type="checkbox" role="switch" data-toggle="autostart" />
+        </label>
+        <label class="toggle">
+          <span>Tự tìm bản mới<small>Hỏi github.com vài giờ một lần. Tắt mục này thì PulseBar không dùng mạng.</small></span>
+          <input id="check-updates" type="checkbox" role="switch" data-toggle="check_updates" />
+        </label>
+        <div class="settings-end">
+          <span id="version" class="num"></span>
+          <button id="btn-reanchor" class="btn" type="button">Căn lại thanh</button>
+          <button id="btn-exit" class="btn" type="button">Thoát</button>
+        </div>
+      </section>
     </div>
     <script type="module" src="/src/flyout.ts"></script>
   </body>

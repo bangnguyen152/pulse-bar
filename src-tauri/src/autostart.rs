@@ -1,171 +1,171 @@
-use std::mem::size_of;
-use std::os::windows::process::CommandExt;
+//! Starts PulseBar with Windows, with normal rights, through the user's `Run` registry key.
+//!
+//! Versions up to 1.2.5 used a scheduled task that ran the program elevated from a folder any
+//! program could write to. That task is only read here in order to replace it.
+
+use crate::winutil::{run_elevated_and_wait, schtasks, system_dir, to_wide};
 use std::path::Path;
-use std::process::Command;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::Registry::{
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY,
+    RRF_RT_REG_SZ,
 };
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
-};
-use windows::Win32::UI::Shell::{
-    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-};
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
-pub const TASK_NAME: &str = "PulseBar_Autostart";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const LEGACY_TASK_NAME: &str = "PulseBar_Autostart";
+pub const REMOVE_LEGACY_ARG: &str = "--remove-legacy-task";
+const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const APPROVED_KEY: PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+const VALUE_NAME: PCWSTR = w!("PulseBar");
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+fn run_command(exe: &Path) -> String {
+    format!("\"{}\"", exe.display())
 }
 
-pub fn build_schtasks_args(enabled: bool, exe_path: &Path) -> Vec<String> {
-    if enabled {
-        let quoted = format!("\"{}\"", exe_path.display());
-        vec![
-            "/Create".to_string(),
-            "/TN".to_string(),
-            TASK_NAME.to_string(),
-            "/TR".to_string(),
-            quoted,
-            "/SC".to_string(),
-            "ONLOGON".to_string(),
-            "/RL".to_string(),
-            "HIGHEST".to_string(),
-            "/F".to_string(),
-        ]
+fn read_run_value() -> Option<String> {
+    let mut buf = vec![0u16; 2048];
+    let mut len = (buf.len() * 2) as u32;
+    let res = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            VALUE_NAME,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut len),
+        )
+    };
+    if res != ERROR_SUCCESS {
+        return None;
+    }
+    let chars = (len as usize / 2).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..chars]).trim_end_matches('\0').to_string())
+}
+
+/// Task Manager's "Startup apps" page stores a disabled entry as an odd first byte.
+fn disabled_in_task_manager() -> bool {
+    let mut buf = [0u8; 32];
+    let mut len = buf.len() as u32;
+    let res = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            APPROVED_KEY,
+            VALUE_NAME,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut len),
+        )
+    };
+    res == ERROR_SUCCESS && len > 0 && buf[0] & 1 == 1
+}
+
+pub fn enable(exe: &Path) -> Result<(), String> {
+    let data = to_wide(&run_command(exe));
+    let res = unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED_KEY, VALUE_NAME);
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            VALUE_NAME,
+            REG_SZ.0,
+            Some(data.as_ptr() as *const _),
+            (data.len() * 2) as u32,
+        )
+    };
+    if res == ERROR_SUCCESS {
+        Ok(())
     } else {
-        vec![
-            "/Delete".to_string(),
-            "/TN".to_string(),
-            TASK_NAME.to_string(),
-            "/F".to_string(),
-        ]
+        Err("Windows không cho lưu mục tự khởi động.".to_string())
     }
 }
 
-pub fn is_process_elevated() -> bool {
+fn disable() {
     unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut ret_len: u32 = 0;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut _),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut ret_len,
-        )
-        .is_ok();
-        let _ = CloseHandle(token);
-        ok && elevation.TokenIsElevated != 0
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE_NAME);
     }
 }
 
-pub fn is_autostart_enabled() -> bool {
-    Command::new("schtasks.exe")
-        .args(["/Query", "/TN", TASK_NAME])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+pub fn is_enabled(exe: &Path) -> bool {
+    let here = run_command(exe);
+    (read_run_value().is_some_and(|v| v.eq_ignore_ascii_case(&here)) && !disabled_in_task_manager())
+        || legacy_task_points_to(exe)
 }
 
-pub fn format_runas_params(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| {
-            if arg.contains(' ') || arg.contains('"') || arg.contains('\t') {
-                let escaped = arg.replace('"', "\\\"");
-                format!("\"{escaped}\"")
-            } else {
-                arg.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub fn set_autostart(enabled: bool, exe_path: &Path) -> Result<bool, String> {
-    let args = build_schtasks_args(enabled, exe_path);
-    if is_process_elevated() {
-        let output = Command::new("schtasks.exe")
-            .args(&args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Không chạy được schtasks: {e}"))?;
-        if output.status.success() || (!enabled && !is_autostart_enabled()) {
-            return Ok(enabled);
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Không cập nhật được tự khởi động: {}", stderr.trim()));
-    }
-
-    // Unelevated: run elevated schtasks.exe via ShellExecuteExW and wait for process exit
-    let param_str = format_runas_params(&args);
-    let params_w = to_wide(&param_str);
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("runas"),
-        lpFile: w!("schtasks.exe"),
-        lpParameters: PCWSTR(params_w.as_ptr()),
-        nShow: SW_HIDE.0,
-        ..Default::default()
-    };
-    let ok = unsafe { ShellExecuteExW(&mut sei) };
-    if ok.is_err() {
-        return Err("Bạn đã huỷ quyền quản trị (UAC), chưa cập nhật tự khởi động.".to_string());
-    }
-    if !sei.hProcess.is_invalid() {
-        unsafe {
-            let _ = WaitForSingleObject(sei.hProcess, 15_000);
-            let _ = CloseHandle(sei.hProcess);
+/// If the folder was moved, the old entry points at nothing: follow the program to its new place.
+pub fn repair_moved_entry(exe: &Path) {
+    if let Some(value) = read_run_value() {
+        let old = value.trim_matches('"');
+        if !old.is_empty() && !Path::new(old).exists() && !disabled_in_task_manager() {
+            let _ = enable(exe);
         }
     }
-    Ok(is_autostart_enabled())
 }
 
-pub fn restart_as_admin(exe_path: &Path) -> Result<(), String> {
-    let exe_w = to_wide(&exe_path.to_string_lossy());
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(exe_w.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res.0 as isize) <= 32 {
-        Err("Không thể khởi động lại với quyền Admin (đã huỷ UAC).".to_string())
-    } else {
-        Ok(())
+/// Turning on never needs admin rights. Turning off does only while the old task still exists.
+pub fn set_enabled(enabled: bool, exe: &Path) -> Result<bool, String> {
+    if enabled {
+        enable(exe)?;
+        return Ok(true);
     }
+    if legacy_task_points_to(exe) {
+        if crate::winutil::is_process_elevated() {
+            delete_legacy_task()?;
+        } else {
+            run_elevated_and_wait(exe, REMOVE_LEGACY_ARG, 30_000)?;
+        }
+    }
+    disable();
+    Ok(is_enabled(exe))
 }
 
-pub fn open_url_in_browser(url: &str) -> Result<(), String> {
-    let url_w = to_wide(url);
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(url_w.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res.0 as isize) <= 32 {
-        Err("Không mở được trình duyệt.".to_string())
-    } else {
-        Ok(())
+fn legacy_task_xml() -> Option<String> {
+    // Elevated processes can read the definition itself, which keeps Vietnamese paths intact.
+    if let Ok(bytes) = std::fs::read(system_dir().join("Tasks").join(LEGACY_TASK_NAME)) {
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            let units: Vec<u16> =
+                bytes[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            return Some(String::from_utf16_lossy(&units));
+        }
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    let out = schtasks(&["/Query", "/TN", LEGACY_TASK_NAME, "/XML"]).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn xml_command(xml: &str) -> Option<String> {
+    let start = xml.find("<Command>")? + "<Command>".len();
+    let end = start + xml[start..].find("</Command>")?;
+    Some(
+        xml[start..end]
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+            .trim()
+            .trim_matches('"')
+            .to_string(),
+    )
+}
+
+/// Only the task that starts *this* copy counts, never one that belongs to another folder.
+pub fn legacy_task_points_to(exe: &Path) -> bool {
+    // Console output may have lost accented letters, so compare the plain ones.
+    fn plain(s: &str) -> String {
+        s.chars().filter(|c| c.is_ascii() && *c != '?').collect::<String>().to_ascii_lowercase()
+    }
+    legacy_task_xml()
+        .and_then(|xml| xml_command(&xml))
+        .is_some_and(|cmd| plain(&cmd) == plain(&exe.to_string_lossy()))
+}
+
+pub fn delete_legacy_task() -> Result<(), String> {
+    match schtasks(&["/Delete", "/TN", LEGACY_TASK_NAME, "/F"]) {
+        Ok(out) if out.status.success() => Ok(()),
+        _ => Err("Không gỡ được tác vụ tự khởi động cũ.".to_string()),
     }
 }
 
@@ -174,36 +174,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_build_schtasks_args_enable_and_disable() {
-        let exe = Path::new(r"C:\Tools\PulseBar\PulseBar.exe");
-        let enable = build_schtasks_args(true, exe);
+    fn run_entry_is_quoted_so_spaces_cannot_be_hijacked() {
         assert_eq!(
-            enable,
-            vec![
-                "/Create",
-                "/TN",
-                "PulseBar_Autostart",
-                "/TR",
-                "\"C:\\Tools\\PulseBar\\PulseBar.exe\"",
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/F"
-            ]
+            run_command(Path::new(r"C:\My Tools\PulseBar.exe")),
+            "\"C:\\My Tools\\PulseBar.exe\""
         );
-        let disable = build_schtasks_args(false, exe);
-        assert_eq!(disable, vec!["/Delete", "/TN", "PulseBar_Autostart", "/F"]);
     }
 
     #[test]
-    fn test_format_runas_params_escapes_quoted_path_with_spaces() {
-        let exe = Path::new(r"C:\My Tools\PulseBar\PulseBar.exe");
-        let args = build_schtasks_args(true, exe);
-        let joined = format_runas_params(&args);
-        assert!(
-            joined.contains(r#""\"C:\My Tools\PulseBar\PulseBar.exe\"""#),
-            "expected escaped quoted path for CommandLineToArgvW, got: {joined}"
-        );
+    fn reads_the_command_of_an_old_task() {
+        let xml = "<Exec><Command>\"C:\\A &amp; B\\PulseBar.exe\"</Command></Exec>";
+        assert_eq!(xml_command(xml).as_deref(), Some(r"C:\A & B\PulseBar.exe"));
+        assert_eq!(xml_command("<Exec/>"), None);
+    }
+
+    #[test]
+    fn a_task_of_another_copy_is_not_ours() {
+        assert!(!legacy_task_points_to(Path::new(r"C:\khong\ton\tai\PulseBar.exe")));
     }
 }

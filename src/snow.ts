@@ -1,5 +1,7 @@
-import { MAX_DT_SEC } from "./animator.ts";
 import type { MotionMode, SnowDensity } from "./types.ts";
+
+/** Longest step after a pause, so flakes do not jump. */
+export const MAX_DT_SEC = 0.05;
 
 export interface Snowflake {
   x: number;
@@ -156,6 +158,7 @@ export class SnowEngine {
 
   start(): void {
     if (this.density === "off" || this.rafId !== null) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     this.resize();
     this.lastTs = performance.now();
     this.ecoAccum = 0;
@@ -198,22 +201,10 @@ export class SnowEngine {
       const twinkle = 0.8 + 0.2 * Math.sin(f.phase * 1.9);
       const alpha = f.alpha * twinkle;
 
-      if (f.layer === 2) {
-        // Soft radial bokeh glow for near snowflakes
-        const grad = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r * 1.6);
-        grad.addColorStop(0, `rgba(${rgb}, ${alpha.toFixed(3)})`);
-        grad.addColorStop(0.55, `rgba(${rgb}, ${(alpha * 0.45).toFixed(3)})`);
-        grad.addColorStop(1, `rgba(${rgb}, 0)`);
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(f.x, f.y, f.r * 1.6, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+      ctx.fill();
     }
   }
 }

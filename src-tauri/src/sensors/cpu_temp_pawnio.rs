@@ -1,9 +1,8 @@
-use crate::autostart::is_process_elevated;
 use crate::sensors::power::{rapl_energy_unit_joules, rapl_power_watts};
 use crate::sensors::TempStatus;
+use crate::winutil::{is_process_elevated, program_files_dir};
 use libloading::Library;
 use std::ffi::{c_char, c_void};
-use std::path::PathBuf;
 use std::time::Instant;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
 
@@ -20,7 +19,7 @@ const SMN_AMD_F17H_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
 const MSR_AMD_RAPL_POWER_UNIT: u64 = 0xC001_0299;
 const MSR_AMD_PKG_ENERGY_STATUS: u64 = 0xC001_029B;
 
-// Embed official signed PawnIO modules directly inside PulseBar.exe (zero external files needed)
+// Official signed PawnIO modules. Only these embedded copies are ever loaded, never a file on disk.
 const EMBEDDED_INTEL_MSR: &[u8] = include_bytes!("../../resources/IntelMSR.bin");
 const EMBEDDED_AMD_FAM17: &[u8] = include_bytes!("../../resources/AMDFamily17.bin");
 
@@ -55,11 +54,11 @@ pub fn detect_cpu_vendor() -> CpuVendor {
         bytes[0..4].copy_from_slice(&res.ebx.to_le_bytes());
         bytes[4..8].copy_from_slice(&res.edx.to_le_bytes());
         bytes[8..12].copy_from_slice(&res.ecx.to_le_bytes());
-        return match &bytes {
+        match &bytes {
             b"GenuineIntel" => CpuVendor::Intel,
             b"AuthenticAMD" => CpuVendor::Amd,
             _ => CpuVendor::Other,
-        };
+        }
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     CpuVendor::Other
@@ -175,18 +174,22 @@ impl Drop for ActivePawnIo {
 
 pub struct PawnIoCpuTempProvider {
     vendor: CpuVendor,
-    resource_dirs: Vec<PathBuf>,
     active: Option<ActivePawnIo>,
     last_status: TempStatus,
 }
 
 unsafe impl Send for PawnIoCpuTempProvider {}
 
+impl Default for PawnIoCpuTempProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PawnIoCpuTempProvider {
-    pub fn new(resource_dirs: Vec<PathBuf>) -> Self {
+    pub fn new() -> Self {
         let mut p = Self {
             vendor: detect_cpu_vendor(),
-            resource_dirs,
             active: None,
             last_status: TempStatus::MissingPawnio,
         };
@@ -194,27 +197,12 @@ impl PawnIoCpuTempProvider {
         p
     }
 
-    fn find_module_blob(&self) -> Option<Vec<u8>> {
-        let (filename, embedded): (&str, &[u8]) = match self.vendor {
-            CpuVendor::Intel => ("IntelMSR.bin", EMBEDDED_INTEL_MSR),
-            CpuVendor::Amd => ("AMDFamily17.bin", EMBEDDED_AMD_FAM17),
-            CpuVendor::Other => return None,
-        };
-
-        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-        let mut candidates = vec![PathBuf::from(pf).join("PawnIO").join(filename)];
-        for dir in &self.resource_dirs {
-            candidates.push(dir.join(filename));
-            candidates.push(dir.join("resources").join(filename));
+    fn module_blob(&self) -> Option<&'static [u8]> {
+        match self.vendor {
+            CpuVendor::Intel => Some(EMBEDDED_INTEL_MSR),
+            CpuVendor::Amd => Some(EMBEDDED_AMD_FAM17),
+            CpuVendor::Other => None,
         }
-        for path in candidates {
-            if let Ok(bytes) = std::fs::read(&path) {
-                if !bytes.is_empty() {
-                    return Some(bytes);
-                }
-            }
-        }
-        Some(embedded.to_vec())
     }
 
     pub fn reinitialize(&mut self) {
@@ -224,23 +212,20 @@ impl PawnIoCpuTempProvider {
             return;
         }
         if !is_process_elevated() {
-            self.last_status = TempStatus::NotElevated;
+            self.last_status = TempStatus::SensorOff;
             return;
         }
 
-        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-        let dll_pf = PathBuf::from(&pf).join("PawnIO").join("PawnIOLib.dll");
-        let lib = unsafe {
-            Library::new(&dll_pf)
-                .or_else(|_| Library::new(r"C:\Program Files\PawnIO\PawnIOLib.dll"))
-                .or_else(|_| Library::new("PawnIOLib.dll"))
-        };
+        // One absolute path that only administrators can write to: this runs with high rights,
+        // so searching the current folder or PATH would let any program slip in its own DLL.
+        let dll = program_files_dir().join("PawnIO").join("PawnIOLib.dll");
+        let lib = unsafe { Library::new(&dll) };
         let Ok(lib) = lib else {
             self.last_status = TempStatus::MissingPawnio;
             return;
         };
 
-        let Some(blob) = self.find_module_blob() else {
+        let Some(blob) = self.module_blob() else {
             self.last_status = TempStatus::Unsupported;
             return;
         };
